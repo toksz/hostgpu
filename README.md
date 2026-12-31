@@ -17,7 +17,7 @@ current image generation stack exactly:
 ## Quick start (fresh GPU node)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/toksz/hostgpu/main/bootstrap.sh | bash
+curl -fsSL https://github.com/toksz/hostgpu/raw/refs/heads/main/bootstrap.sh | bash
 ```
 
 or manually:
