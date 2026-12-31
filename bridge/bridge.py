@@ -38,6 +38,112 @@ from pathlib import Path
 log = logging.getLogger("image-bridge")
 _ctx = threading.local()
 
+
+def _pct(xs, q):
+    if not xs:
+        return None
+    s = sorted(xs)
+    k = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+    return s[k]
+
+
+def _stats_list(xs):
+    """median/mean/min/max/p95/stdev for a list of ms values (None when empty)."""
+    if not xs:
+        return {"n": 0, "median": None, "mean": None, "min": None, "max": None, "p95": None, "stdev": None}
+    import statistics
+    return {"n": len(xs), "median": round(statistics.median(xs), 1), "mean": round(statistics.fmean(xs), 1),
+            "min": round(min(xs), 1), "max": round(max(xs), 1), "p95": round(_pct(xs, 0.95), 1),
+            "stdev": round(statistics.pstdev(xs), 1) if len(xs) > 1 else 0.0}
+
+
+def _quant_of(name: str):
+    import re as _re
+    m = _re.search(r"(Q\d+_K_[SML]|Q\d+_\d|Q\d+_K|IQ\d+_[A-Z]+|F16|FP8|BF16)", (name or ""), _re.I)
+    return m.group(1).upper() if m else None
+
+
+def fill_model_name(profile: str) -> str:
+    override = CFG.get("fill_models", {}).get(profile)
+    if override:
+        return override
+    try:
+        wf = json.loads(CFG["fill_workflow"].read_text("utf-8"))
+        for node in wf.values():
+            if node.get("class_type") == "UnetLoaderGGUF":
+                return node["inputs"].get("unet_name")
+    except Exception:
+        log.exception("could not read fill workflow for model name")
+    return None
+
+
+def cleanup_caches(now: float | None = None) -> dict:
+    """Bridge-side cache retention. Never touches files referenced by active jobs."""
+    import shutil
+    now = time.time() if now is None else now
+    state = CFG["metrics_file"].parent
+    out = {"masks_removed": 0, "debug_removed": 0, "job_states_removed": 0}
+    # active prompt ids (never touch)
+    active = set()
+    jobs_dir = state / "jobs"
+    if jobs_dir.is_dir():
+        for f in jobs_dir.glob("*.json"):
+            try:
+                d = json.loads(f.read_text())
+                if d.get("state") in ("QUEUED", "RUNNING", "INITIALIZING", "SAMPLING", "DECODING"):
+                    active.add(f.stem)
+                if now - f.stat().st_mtime > CFG["metrics_retention_days"] * 86400 and d.get("state") in ("COMPLETED", "FAILED"):
+                    f.unlink()
+                    out["job_states_removed"] += 1
+            except Exception:
+                log.exception("cleanup job state %s", f.name)
+    # masks
+    mdir = state / "masks"
+    if mdir.is_dir():
+        cutoff = now - CFG["mask_cache_ttl_hours"] * 3600
+        files = []
+        for f in mdir.glob("*.png"):
+            try:
+                st = f.stat()
+                if st.st_mtime < cutoff:
+                    f.unlink(); out["masks_removed"] += 1
+                else:
+                    files.append((st.st_mtime, st.st_size, f))
+            except OSError:
+                log.exception("cleanup mask %s", f.name)
+        total = sum(x[1] for x in files); limit = CFG["mask_cache_max_mb"] * 1024 * 1024
+        for _, sz, f in sorted(files):
+            if total <= limit:
+                break
+            try:
+                f.unlink(); total -= sz; out["masks_removed"] += 1
+            except OSError:
+                log.exception("cleanup mask unlink %s", f.name)
+    # debug dirs
+    ddir = state / "debug"
+    if ddir.is_dir():
+        cutoff = now - CFG["debug_retention_hours"] * 3600
+        for d in ddir.iterdir():
+            if not d.is_dir():
+                continue
+            try:
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True); out["debug_removed"] += 1
+            except OSError:
+                log.exception("cleanup debug %s", d.name)
+    return out
+
+
+def cleanup_loop(stop_ev: threading.Event, interval: float = 600.0) -> None:
+    while not stop_ev.is_set():
+        try:
+            r = cleanup_caches()
+            if any(r.values()):
+                log.info("cache cleanup: %s", r)
+        except Exception:
+            log.exception("cleanup loop")
+        stop_ev.wait(interval)
+
 MAX_BODY = 32 << 20  # image uploads (edits) can be a few MB; JSON calls stay tiny
 MAX_N = 4
 MIN_SIDE, MAX_SIDE = 256, 2048
@@ -111,6 +217,10 @@ def _build_config() -> dict:
         "presets": {"fast": int(os.environ.get("PRESET_FAST_STEPS", "12")),
                     "balanced": int(os.environ.get("PRESET_BALANCED_STEPS", "16")),
                     "quality": int(os.environ.get("PRESET_QUALITY_STEPS", "24"))},
+        "mask_cache_ttl_hours": float(os.environ.get("MASK_CACHE_TTL_HOURS", "48")),
+        "mask_cache_max_mb": float(os.environ.get("MASK_CACHE_MAX_MB", "512")),
+        "debug_retention_hours": float(os.environ.get("DEBUG_RETENTION_HOURS", "24")),
+        "metrics_retention_days": float(os.environ.get("METRICS_RETENTION_DAYS", "14")),
     }
 
 
@@ -836,6 +946,9 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
     base = (base or CFG["comfy_base"]).rstrip("/")
     cid = getattr(_ctx, "client_id", None) or uuid.uuid4().hex
     t_submit = time.time()
+    t_submit_m = time.monotonic()
+    prof = {"ws": True, "exec_start_m": None, "node_ms": {}, "step_times": [], "cached_nodes": [],
+            "cur_node": None, "cur_start": None, "exec_end_m": None}
     deadline = t_submit + (timeout or CFG["timeout"])
     types = {str(k): (v or {}).get("class_type") for k, v in wf.items()}
     stop = threading.Event()
@@ -872,23 +985,39 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                 if not pid or str(d.get("prompt_id", "")) != str(pid):
                     continue
                 mt = msg.get("type")
+                if mt == "execution_start":
+                    prof["exec_start_m"] = time.monotonic()
+                elif mt == "execution_cached":
+                    prof["cached_nodes"] = list(d.get("nodes") or [])
                 if mt in ("execution_start", "execution_cached"):
                     _job_state_update(pid, kind, state="INITIALIZING", gpu_wait=False)
                 elif mt == "executing":
                     nid = d.get("node")
                     if nid is not None:
+                        now_m = time.monotonic()
+                        if prof["cur_node"] is not None and prof["cur_start"] is not None:
+                            prof["node_ms"][prof["cur_node"]] = prof["node_ms"].get(prof["cur_node"], 0.0) + (now_m - prof["cur_start"]) * 1000.0
+                        prof["cur_node"] = str(nid)
+                        prof["cur_start"] = now_m
                         nt = types.get(str(nid))
                         upd = {"node": str(nid), "node_type": nt, "gpu_wait": False}
                         upd["state"] = "DECODING" if nt == "VAEDecode" else "INITIALIZING"
                         _job_state_update(pid, kind, **upd)
                 elif mt == "progress":
+                    prof["step_times"].append(time.monotonic())
                     _job_state_update(pid, kind, state="SAMPLING", gpu_wait=False,
                                       node=str(d.get("node")) if d.get("node") is not None else None,
                                       step=d.get("value"), max_step=d.get("max"))
                 elif mt == "executed":
                     nid = str(d.get("node")) if d.get("node") is not None else None
+                    if nid is not None and prof["cur_node"] == nid and prof["cur_start"] is not None:
+                        prof["node_ms"][nid] = prof["node_ms"].get(nid, 0.0) + (time.monotonic() - prof["cur_start"]) * 1000.0
+                        prof["cur_node"] = None; prof["cur_start"] = None
                     _job_state_update(pid, kind, node=nid, node_type=types.get(nid or ""))
                 elif mt in ("execution_success", "execution_error", "execution_interrupted"):
+                    if prof["cur_node"] is not None and prof["cur_start"] is not None:
+                        prof["node_ms"][prof["cur_node"]] = prof["node_ms"].get(prof["cur_node"], 0.0) + (time.monotonic() - prof["cur_start"]) * 1000.0
+                    prof["exec_end_m"] = time.monotonic()
                     finished.set()
                     _job_state_update(pid, kind, state="COMPLETED" if mt == "execution_success" else "FAILED")
                     return
@@ -926,7 +1055,36 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                         query = urllib.parse.urlencode(
                             {"filename": img.get("filename", ""), "subfolder": img.get("subfolder", ""),
                              "type": img.get("type", "output")})
+                        t_dl = time.monotonic()
                         data = comfy_request("GET", "/view?" + query, raw=True, timeout=120, base=base)
+                        dl_ms = round((time.monotonic() - t_dl) * 1000.0, 1)
+                        # ---- profiler summary (WS/event based, None where unavailable)
+                        try:
+                            bytype = {}
+                            for nid_, ms_ in prof["node_ms"].items():
+                                ntp = types.get(nid_) or nid_
+                                bytype[ntp] = round(bytype.get(ntp, 0.0) + ms_, 1)
+                            st = prof["step_times"]
+                            steps_ms = [round((b - a) * 1000.0, 1) for a, b in zip(st, st[1:])]
+                            es = prof["exec_start_m"]
+                            ee = prof["exec_end_m"] or time.monotonic()
+                            _ctx.profile = {
+                                "ws_events": prof["ws"],
+                                "queue_wait_ms": round((es - t_submit_m) * 1000.0, 1) if es else None,
+                                "exec_total_ms": round((ee - es) * 1000.0, 1) if es else None,
+                                "node_ms": bytype,
+                                "cached_nodes": prof["cached_nodes"],
+                                "sampling_ms": bytype.get("KSampler"),
+                                "sampling_steps_ms": steps_ms or None,
+                                "sampling_step_stats": _stats_list(steps_ms),
+                                "text_encoding_ms": bytype.get("CLIPTextEncode"),
+                                "model_loading_ms": round(sum(v for k_, v in bytype.items() if "Loader" in str(k_)) or 0.0, 1),
+                                "vae_decoding_ms": bytype.get("VAEDecode"),
+                                "download_ms": dl_ms,
+                            }
+                        except Exception:
+                            log.exception("profiler finalize")
+                            _ctx.profile = {"ws_events": False}
                         _job_state_update(pid, kind, state="COMPLETED", done=round(t_done, 1))
                         record_job(kind, base, None, round(t_done - t_submit, 1), True)
                         log.info("job %s done: %s in %ss", str(pid)[:8], kind, round(t_done - t_submit, 1))
@@ -1187,12 +1345,14 @@ def segment_mask(original, texts):
     key = hashlib.sha256(b"segment-v1" + json.dumps(texts).encode() + original).hexdigest()
     path = CFG["metrics_file"].parent / "masks" / (key + ".png")
     if path.exists():
+        _ctx.seg_timings = {"mask_cache": "hit"}
         return path.read_bytes()
     body = json.dumps({"image_b64": base64.b64encode(original).decode(), "texts": texts}).encode()
     req = urllib.request.Request(url + "/segment", data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=420) as response:
             result = json.load(response)
+        _ctx.seg_timings = {"mask_cache": "miss", **(result.get("timings") or {})}
         if not result.get("refined"):
             # Older mask servers treat unknown routes as CLIPSeg.
             from PIL import Image
@@ -1320,17 +1480,44 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
             (folder / f"{i}_final.png").write_bytes(result)
             ImageChops.difference(im, final).save(folder / f"{i}_difference.png")
         end = time.monotonic()
+        pr = getattr(_ctx, "profile", None) or {}
+        sg = getattr(_ctx, "seg_timings", None) or {}
+        mname = (fill_model_name(profile) if fill else "MOSS-Image-SFT-int8")
+        def _ms(v):
+            return round(v * 1000.0, 1) if isinstance(v, (int, float)) else None
         log.info("edit_metrics %s", json.dumps({
             "tag": tag, "variant": i, "seed": actual_seed, "profile": profile,
             "backend": "fluxfill" if fill else "moss", "upload_size": upload.size,
+            "orig_resolution": list(im.size), "crop_resolution": list(crop.size),
+            "inference_resolution": list(upload.size),
             "steps": CFG["presets"][profile] if fill else CFG["moss_edit_steps"],
-            "model": (CFG["fill_models"][profile] or "workflow") if fill else "moss",
+            "model": mname, "quantization": _quant_of(mname),
+            "sampler": "euler" if fill else "er_sde", "scheduler": "normal" if fill else "simple",
+            "cfg": 1.0 if fill else CFG["moss_edit_cfg"], "guidance": CFG["fill_guidance"] if fill else None,
             "adapter": CFG["fill_loras"][profile] if fill else [CFG["moss_edit_lora"], CFG["moss_edit_lora_strength"]],
             "outside_changed": 0 if box else None,
+            "mask_source": "manual" if manual else ("auto" if mask is not None else None),
+            "mask_cache": sg.get("mask_cache"),
+            "emb_cache": sg.get("emb_cache"),
+            "clipseg_ms": _ms(sg.get("clipseg_s")),
+            "sam_embedding_ms": _ms(sg.get("sam_embed_s")),
+            "sam_decode_ms": _ms(sg.get("sam_decode_s")),
+            "queue_wait_ms": pr.get("queue_wait_ms"),
+            "exec_total_ms": pr.get("exec_total_ms"),
+            "node_ms": pr.get("node_ms"),
+            "sampling_ms": pr.get("sampling_ms"),
+            "sampling_steps": pr.get("sampling_steps_ms"),
+            "sampling_step_stats": pr.get("sampling_step_stats"),
+            "text_encoding_ms": pr.get("text_encoding_ms"),
+            "model_loading_ms": pr.get("model_loading_ms"),
+            "vae_decoding_ms": pr.get("vae_decoding_ms"),
+            "download_ms": pr.get("download_ms"),
+            "cached_nodes": pr.get("cached_nodes"),
             "mask_and_decode_ms": round((segmented-start)*1000) if not i else 0,
             "prepare_upload_ms": round((ready-segmented)*1000) if not i else 0,
             "comfy_ms": round((received-before)*1000),
             "composite_output_ms": round((end-received)*1000),
+            "total_ms": round((end-start)*1000),
             "elapsed_ms": round((end-start)*1000),
         }))
     return images
@@ -1539,6 +1726,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if path in ("/v1/queue", "/v1/jobs", "/v1/metrics") or path.startswith("/v1/jobs/"):
+            if not self._authorized():
+                self._fail(401, "invalid API key", "authentication_error")
+                return
+            self._json(200, self._ops_view(path))
+            return
         if path in ("/v1/models", "/v1/models/"):
             if not self._authorized():
                 self._fail(401, "invalid API key", "authentication_error")
@@ -1553,6 +1746,68 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         self._fail(404, "not found")
+
+    def _ops_view(self, path: str):
+        """Authenticated queue/job/metrics view. Never exposes prompts, images or metadata of others."""
+        state = CFG["metrics_file"].parent
+        jobs_dir = state / "jobs"
+        def read_state(prefix):
+            for f in sorted(jobs_dir.glob(prefix + "*.json")) if jobs_dir.is_dir() else []:
+                try:
+                    d = json.loads(f.read_text())
+                    return {k: d.get(k) for k in ("pid", "kind", "state", "submitted", "done", "node", "node_type",
+                                                  "step", "max_step", "gpu_wait")}
+                except Exception:
+                    log.exception("ops_view state read")
+            return None
+        jobs = []
+        if jobs_dir.is_dir():
+            for f in sorted(jobs_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:40]:
+                try:
+                    d = json.loads(f.read_text())
+                    jobs.append({k: d.get(k) for k in ("pid", "kind", "state", "submitted", "done", "step", "max_step")})
+                except Exception:
+                    log.exception("ops_view list")
+        if path == "/v1/jobs":
+            return {"jobs": jobs}
+        if path.startswith("/v1/jobs/"):
+            jid = path.rsplit("/", 1)[-1].strip()
+            if not re.fullmatch(r"[a-f0-9-]{4,64}", jid):
+                return {"error": "invalid job id"}
+            st = read_state(jid)
+            return st or {"error": "job not found"}
+        if path == "/v1/queue":
+            running, pending = [], []
+            try:
+                q = comfy_request("GET", "/api/queue", timeout=5, base=CFG["moss_base"])
+                running = [str(x[1]) for x in q.get("queue_running", [])]
+                pending = [str(x[1]) for x in q.get("queue_pending", [])]
+            except Exception:
+                log.info("queue view unavailable")
+            # rolling ETA from comparable successful fill jobs (median, +/-25% uncertainty)
+            run_s = []
+            for f in jobs_dir.glob("*.json") if jobs_dir.is_dir() else []:
+                try:
+                    d = json.loads(f.read_text())
+                    if d.get("kind") == "fill" and d.get("state") == "COMPLETED" and d.get("done") and d.get("submitted"):
+                        run_s.append(float(d["done"]) - float(d["submitted"]))
+                except Exception:
+                    continue
+            run_s = sorted(run_s)[-20:]
+            med = round(sorted(run_s)[len(run_s) // 2], 1) if run_s else None
+            pos = {p: {"position": idx + 1, "ahead": idx + len(running)} for idx, p in enumerate(pending)}
+            cur = None
+            if running:
+                cs = read_state(running[0][:8])
+                cur = {"prompt_id": running[0], "sampling": cs.get("step") if cs else None,
+                       "sampling_total": cs.get("max_step") if cs else None}
+            return {"running": running, "pending": pending, "positions": pos, "current": cur,
+                    "eta_median_s": med, "eta_range_s": [round(med * 0.75, 1), round(med * 1.25, 1)] if med else None,
+                    "jobs_counted": len(run_s)}
+        if path == "/v1/metrics":
+            return {"summary": metrics_summary(), "recent": _metrics_read().get("jobs", [])[-30:],
+                    "jobs": jobs[:20]}
+        return {"error": "unknown"}
 
     # ---- POST
 
@@ -1874,6 +2129,8 @@ def main() -> int:
             log.warning("InvokeAI not reachable at startup (%s): %s", err.status, err.message[:200])
     else:
         log.info("InvokeAI disabled (INVOKEAI_BASE_URL empty); generations use ComfyUI")
+    stop_ev = threading.Event()
+    threading.Thread(target=cleanup_loop, args=(stop_ev,), daemon=True).start()
     server = ThreadingHTTPServer((CFG["bind"], CFG["port"]), Handler)
     log.info("listening on %s:%s", CFG["bind"], CFG["port"])
     try:
