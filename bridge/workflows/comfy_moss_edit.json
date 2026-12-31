@@ -1,0 +1,16 @@
+{
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "moss_image_sft_int8_convrot.safetensors", "weight_dtype": "default"}},
+  "2": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "moss_image_edit_lora_rank_64_bf16.safetensors", "strength_model": 1.0}},
+  "3": {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {"model": ["2", 0], "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 1.0}},
+  "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3.5_9b_w4a8_gptq.safetensors", "type": "moss_image", "device": "default"}},
+  "5": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae_small.safetensors"}},
+  "6": {"class_type": "LoadImage", "inputs": {"image": "input.png"}},
+  "7": {"class_type": "GetImageSize", "inputs": {"image": ["6", 0]}},
+  "8": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": ["7", 0], "height": ["7", 1], "batch_size": 1}},
+  "9": {"class_type": "ImageScaleToTotalPixels", "inputs": {"image": ["6", 0], "upscale_method": "lanczos", "megapixels": 1.0, "resolution_steps": 16}},
+  "10": {"class_type": "TextEncodeMOSSImageEdit", "inputs": {"clip": ["4", 0], "prompt": "edit instruction", "edit_format": "Moss-Image-Edit", "images.image_0": ["9", 0], "image_strength": 1.0, "vae": ["5", 0]}},
+  "11": {"class_type": "TextEncodeMOSSImageEdit", "inputs": {"clip": ["4", 0], "prompt": "", "edit_format": "Moss-Image-Edit", "images.image_0": ["9", 0], "image_strength": 1.0, "vae": ["5", 0]}},
+  "12": {"class_type": "KSampler", "inputs": {"model": ["3", 0], "seed": 42, "steps": 30, "cfg": 4.0, "sampler_name": "euler", "scheduler": "normal", "positive": ["10", 0], "negative": ["11", 0], "latent_image": ["8", 0], "denoise": 1.0}},
+  "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["5", 0]}},
+  "14": {"class_type": "SaveImage", "inputs": {"images": ["13", 0], "filename_prefix": "moss_edit"}}
+}
