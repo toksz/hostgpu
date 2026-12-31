@@ -52,6 +52,9 @@ EMB_CACHE_MAX = int(os.getenv("SAM_EMBEDDING_CACHE_SIZE", "16"))
 EMB_DISK = os.getenv("SAM_EMBEDDING_DISK_CACHE", "1").strip().lower() in ("1", "true", "yes", "on")
 EMB_TTL_S = float(os.getenv("SAM_EMBEDDING_CACHE_TTL_HOURS", "24")) * 3600.0
 EMB_DIR = Path(os.getenv("SAM_EMBEDDING_CACHE_DIR", str(Path.home() / "mask_emb_cache")))
+EMB_DISK_MAX_MB = float(os.getenv("SAM_EMBEDDING_DISK_MAX_MB", "512"))
+CUDA_RETRY_S = float(os.getenv("SAM_CUDA_RETRY_S", "300"))
+SAM_DEVICE_CFG = os.getenv("SAM_DEVICE", _LEGACY or "cpu").strip().lower()
 PORT = int(os.getenv("PORT", "8898"))
 LOCK = threading.Lock()
 
@@ -64,6 +67,7 @@ SPROC = SamProcessor.from_pretrained("facebook/sam-vit-base")
 EMB_CACHE: "OrderedDict[str, dict]" = OrderedDict()
 if EMB_DISK:
     EMB_DIR.mkdir(parents=True, exist_ok=True)
+CUDA_RETRY_AT = [time.time() + CUDA_RETRY_S]   # early retry allowed after startup
 print("ready", CDEV, SDEV, "disk_cache" if EMB_DISK else "ram_cache_only", flush=True)
 
 
@@ -76,6 +80,33 @@ def _emb_key(img: Image.Image) -> str:
     h.update(str(img.size).encode())
     h.update(img.tobytes())
     return h.hexdigest()
+
+
+def _purge_disk():
+    """Remove expired entries and enforce the disk cache size limit (oldest first)."""
+    if not EMB_DISK or not EMB_DIR.is_dir():
+        return
+    now = time.time()
+    files = []
+    for f in EMB_DIR.glob("*.pt"):
+        try:
+            st = f.stat()
+            if now - st.st_mtime > EMB_TTL_S:
+                f.unlink(missing_ok=True)
+                continue
+            files.append((st.st_mtime, st.st_size, f))
+        except OSError as err:
+            print(f"WARN purge stat {f.name}: {err}", flush=True)
+    total = sum(sz for _, sz, _ in files)
+    limit = EMB_DISK_MAX_MB * 1024 * 1024
+    for mtime, sz, f in sorted(files):
+        if total <= limit:
+            break
+        try:
+            f.unlink()
+            total -= sz
+        except OSError as err:
+            print(f"WARN purge unlink {f.name}: {err}", flush=True)
 
 
 def _load_emb_from_ram(key):
@@ -95,7 +126,7 @@ def _load_emb_from_disk(key):
         if time.time() - f.stat().st_mtime > EMB_TTL_S:
             f.unlink(missing_ok=True)
             return None
-        d = torch.load(f, map_location="cpu", weights_only=False)
+        d = torch.load(f, map_location="cpu", weights_only=True)
         return {"embeddings": d["embeddings"], "original_sizes": d["original_sizes"],
                 "reshaped_input_sizes": d["reshaped_input_sizes"]}
     except Exception as err:  # corrupt/old cache entry: ignore but log
@@ -115,14 +146,40 @@ def _store_emb(key, emb: dict):
             tmp = EMB_DIR / (key + ".pt.tmp")
             torch.save(cpu, tmp)
             tmp.replace(EMB_DIR / (key + ".pt"))
+            _purge_disk()
         except Exception as err:
             print(f"WARN disk emb cache write failed: {err}", flush=True)
 
 
+def _promote_ram(key, emb):
+    EMB_CACHE[key] = emb
+    EMB_CACHE.move_to_end(key)
+    while len(EMB_CACHE) > EMB_CACHE_MAX:
+        EMB_CACHE.popitem(last=False)
+
+
+def _maybe_retry_cuda():
+    """After a CUDA fallback, try to move SAM back to CUDA when the retry window elapsed."""
+    global SDEV
+    if SDEV == "cuda" or SAM_DEVICE_CFG not in ("cuda", "auto") or FALLBACK == "cuda":
+        return
+    if not torch.cuda.is_available() or time.time() < CUDA_RETRY_AT[0]:
+        return
+    try:
+        SMODEL.to("cuda")
+        SDEV = "cuda"
+        EMB_CACHE.clear()
+        print("INFO sam retry: back on cuda", flush=True)
+    except Exception as err:
+        CUDA_RETRY_AT[0] = time.time() + CUDA_RETRY_S
+        print(f"WARN sam retry failed: {err}", flush=True)
+
+
 def _sam_fallback(err: Exception):
     global SDEV
-    print(f"WARN sam cuda failed ({err}); falling back to {FALLBACK}", flush=True)
+    print(f"WARN sam cuda failed ({err}); falling back to {FALLBACK} for {CUDA_RETRY_S}s", flush=True)
     SDEV = FALLBACK
+    CUDA_RETRY_AT[0] = time.time() + CUDA_RETRY_S
     try:
         SMODEL.to(SDEV)
     except Exception as err2:
@@ -140,11 +197,16 @@ def _sync():
 
 def refine(img, box):
     t = {}
+    _maybe_retry_cuda()
     key = _emb_key(img)
     emb, src = _load_emb_from_ram(key)
     if emb is None:
         emb = _load_emb_from_disk(key)
-        src = "disk" if emb is not None else "miss"
+        if emb is not None:
+            src = "disk"
+            _promote_ram(key, emb)     # disk hit -> RAM LRU, avoids repeated disk reads
+        else:
+            src = "miss"
     if emb is None:
         t0 = time.perf_counter()
         try:
