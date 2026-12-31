@@ -18,7 +18,7 @@ if [ ! -f "$COMFY/main.py" ]; then
   git clone https://github.com/Comfy-Org/ComfyUI.git "$COMFY"
 fi
 git -C "$COMFY" fetch -q --all || true
-git -C "$COMFY" checkout -q "$COMFY_COMMIT" || echo "WARN: pinned commit not found, keeping current checkout"
+git -C "$COMFY" checkout -q "$COMFY_COMMIT"
 
 echo "== [3/6] Python venv (torch cu128 + requirements + transformers/gguf)"
 if [ ! -x "$PY" ]; then
@@ -39,18 +39,32 @@ mkdir -p "$COMFY/custom_nodes"
 if [ ! -d "$COMFY/custom_nodes/ComfyUI-GGUF" ]; then
   git clone https://github.com/city96/ComfyUI-GGUF "$COMFY/custom_nodes/ComfyUI-GGUF"
 fi
-git -C "$COMFY/custom_nodes/ComfyUI-GGUF" checkout -q "$GGUF_NODE_COMMIT" || true
+git -C "$COMFY/custom_nodes/ComfyUI-GGUF" checkout -q "$GGUF_NODE_COMMIT"
 
 echo "== [5/6] Model downloads (~35 GB total)"
 mkdir -p "$COMFY/models/unet" "$COMFY/models/diffusion_models" "$COMFY/models/text_encoders" \
          "$COMFY/models/vae" "$COMFY/models/loras" "$COMFY/user/default/workflows"
-dl() { # dl <url> <dest>  (resume into .part, atomic rename, never trust a partial file)
-  local url="$1" dest="$2" part="$2.part"
-  if [ -s "$dest" ]; then echo "  ok: $(basename "$dest")"; return 0; fi
+dl() { # dl <url> <dest>
+  local url="$1" dest="$2"
+  local part="$dest.part" expected=""
+  if [[ -n "${MODEL_SHA256_FILE:-}" ]]; then
+    expected=$(awk -v name="$(basename "$dest")" '$2 == name {print $1; exit}' "$MODEL_SHA256_FILE")
+    [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Missing checksum for $dest" >&2; return 1; }
+  fi
+  if [[ -s "$dest" ]]; then
+    if [[ -n "$expected" ]]; then
+      printf '%s  %s\n' "$expected" "$dest" | sha256sum -c -
+    fi
+    return 0
+  fi
   echo "  get: $(basename "$dest")"
   curl -fL -C - --retry 5 --connect-timeout 25 -sS -o "$part" "$url"
-  [ -s "$part" ] || { echo "download failed: $dest"; exit 1; }
-  mv -f "$part" "$dest"
+  [[ -s "$part" ]] || return 1
+  if [[ -n "$expected" ]] && ! printf '%s  %s\n' "$expected" "$part" | sha256sum -c -; then
+    mv "$part" "$part.invalid"
+    return 1
+  fi
+  mv "$part" "$dest"
 }
 MOSS=https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095
 dl "$MOSS/diffusion_models/moss_image_sft_int8_convrot.safetensors" "$COMFY/models/diffusion_models/moss_image_sft_int8_convrot.safetensors"
@@ -61,6 +75,13 @@ dl "https://huggingface.co/axiomofmind/Moss-image-nsfw-uncensored-lora/resolve/m
    "$COMFY/models/loras/MOSS-Image-NSFW-Uncensored-LoRA-ComfyUI.safetensors"
 dl "https://huggingface.co/YarvixPA/FLUX.1-Fill-dev-GGUF/resolve/main/flux1-fill-dev-Q4_K_S.gguf" \
    "$COMFY/models/unet/flux1-fill-dev-Q4_K_S.gguf"
+for quant in ${FILL_EXTRA_QUANTS:-}; do
+  case "$quant" in
+    Q6_K|Q8_0) dl "https://huggingface.co/YarvixPA/FLUX.1-Fill-dev-GGUF/resolve/main/flux1-fill-dev-$quant.gguf" \
+      "$COMFY/models/unet/flux1-fill-dev-$quant.gguf" ;;
+    *) echo "Unsupported Fill quantization: $quant" >&2; exit 1 ;;
+  esac
+done
 dl "https://huggingface.co/QuantStack/FLUX.1-Kontext-dev-GGUF/resolve/main/flux1-kontext-dev-Q4_K_M.gguf" \
    "$COMFY/models/unet/flux1-kontext-dev-Q4_K_M.gguf"
 dl "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors" \

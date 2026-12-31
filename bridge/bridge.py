@@ -95,12 +95,19 @@ def _build_config() -> dict:
         "metrics_file": Path(os.environ.get("BRIDGE_METRICS_FILE", "/srv/openai-image-bridge/state/job_metrics.json")),
         "mask_service_url": os.environ.get("MOSS_MASK_URL", "http://127.0.0.1:18191/"),
         "auto_mask": os.environ.get("MOSS_AUTO_MASK", "1").strip().lower() in ("1", "true", "yes", "on"),
+        "debug_artifacts": os.getenv("DEBUG_ARTIFACTS", "off").strip().lower(),
+        "allow_full": os.getenv("ALLOW_FULL_FALLBACK", "0") == "1",
+        "fill_loras": {k: (os.getenv("FILL_LORA_" + k.upper(), ""),
+                           float(os.getenv("FILL_LORA_STRENGTH_" + k.upper(), "0.5")))
+                       for k in ("fast", "balanced", "quality")},
+        "fill_models": {k: os.getenv("FILL_MODEL_" + k.upper(), "") for k in ("fast", "balanced", "quality")},
+        "budgets": {k: int(os.getenv("FILL_PIXELS_" + k.upper(), v)) for k, v in
+                    (("fast", "650000"), ("balanced", "1000000"), ("quality", "1500000"))},
         "edit_backend": os.environ.get("EDIT_BACKEND", "fluxfill").strip().lower(),
         "fill_workflow": Path(os.environ.get("FILL_WORKFLOW", "/srv/openai-image-bridge/comfy_flux_fill.json")),
         "fill_steps": int(os.environ.get("FILL_STEPS", "24")),
         "fill_guidance": float(os.environ.get("FILL_GUIDANCE", "30")),
         "fill_timeout": float(os.environ.get("FILL_TIMEOUT_S", "1800")),
-        "debug_artifacts": os.environ.get("DEBUG_ARTIFACTS", "always").strip().lower(),
         "presets": {"fast": int(os.environ.get("PRESET_FAST_STEPS", "12")),
                     "balanced": int(os.environ.get("PRESET_BALANCED_STEPS", "16")),
                     "quality": int(os.environ.get("PRESET_QUALITY_STEPS", "24"))},
@@ -641,10 +648,12 @@ def comfy_request(method: str, path: str, body=None, raw=False, timeout: float =
         raise InvokeError(502, f"ComfyUI connection error: {err}") from None
 
 
-def comfy_upload(image: bytes, filename: str, content_type: str) -> str:
-    body, header = encode_multipart("image", filename, content_type, image, {"overwrite": "true"})
+def comfy_upload(image: bytes, filename: str, content_type: str, base=None) -> str:
+    suffix = Path(filename).suffix.lower()
+    filename = uuid.uuid4().hex + (suffix if suffix in (".png", ".jpg", ".jpeg", ".webp") else ".png")
+    body, header = encode_multipart("image", filename, content_type, image, {"overwrite": "false"})
     req = urllib.request.Request(
-        CFG["comfy_base"] + "/upload/image", data=body, headers={"Content-Type": header}, method="POST"
+        (base or CFG["comfy_base"]) + "/upload/image", data=body, headers={"Content-Type": header}, method="POST"
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -830,7 +839,6 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
     deadline = t_submit + (timeout or CFG["timeout"])
     types = {str(k): (v or {}).get("class_type") for k, v in wf.items()}
     stop = threading.Event()
-    done_ev = threading.Event()
     ws = None
     try:
         from websockets.sync.client import connect as ws_connect
@@ -840,6 +848,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
         log.info("ws connect failed (%s); using REST fallback", err)
         ws = None
 
+    finished = threading.Event()
     pid_holder = {"pid": None}
 
     def ws_loop() -> None:
@@ -860,7 +869,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                     continue
                 d = msg.get("data") or {}
                 pid = pid_holder["pid"]
-                if not pid or str(d.get("prompt_id", ""))[:8] != str(pid)[:8]:
+                if not pid or str(d.get("prompt_id", "")) != str(pid):
                     continue
                 mt = msg.get("type")
                 if mt in ("execution_start", "execution_cached"):
@@ -880,8 +889,8 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                     nid = str(d.get("node")) if d.get("node") is not None else None
                     _job_state_update(pid, kind, node=nid, node_type=types.get(nid or ""))
                 elif mt in ("execution_success", "execution_error", "execution_interrupted"):
+                    finished.set()
                     _job_state_update(pid, kind, state="COMPLETED" if mt == "execution_success" else "FAILED")
-                    done_ev.set()
                     return
         except Exception:
             log.exception("ws monitor loop failed")
@@ -926,6 +935,13 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                 _job_state_update(pid, kind, state="FAILED")
                 record_job(kind, base, None, None, False)
                 raise InvokeError(504, "timed out waiting for ComfyUI")
+            if th is not None and th.is_alive() and not finished.is_set():
+                finished.wait(5)
+                continue
+            if finished.is_set():
+                # ComfyUI can emit completion just before the history entry is visible.
+                time.sleep(0.1)
+                continue
             # REST fallback for queue state (explicit pending/running; never downgrades)
             try:
                 q = comfy_request("GET", "/api/queue", timeout=10, base=base)
@@ -941,10 +957,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                                       gpu_wait=cur_state in (None, "QUEUED", "RUNNING"))
             except InvokeError:
                 pass
-            if done_ev.is_set():
-                time.sleep(0.05)   # WS terminal event: fetch history immediately
-                continue
-            time.sleep(2.5)
+            finished.wait(1.0)
     finally:
         stop.set()
         try:
@@ -987,7 +1000,7 @@ def comfy_t2i(prompt: str, width: int, height: int, seed: int) -> bytes:
     return comfy_run(wf, kind="t2i")
 
 
-def moss_edit(prompt: str, negative: str, image_name: str, seed: int) -> bytes:
+def moss_edit(prompt: str, negative: str, image_name: str, seed: int, base=None) -> bytes:
     wf = json.loads(CFG["moss_edit_workflow"].read_text("utf-8"))
     for node in wf.values():
         ct = node.get("class_type")
@@ -997,39 +1010,13 @@ def moss_edit(prompt: str, negative: str, image_name: str, seed: int) -> bytes:
             node["inputs"]["lora_name"] = CFG["moss_edit_lora"]
             node["inputs"]["strength_model"] = CFG["moss_edit_lora_strength"]
         elif ct == "TextEncodeMOSSImageEdit":
-            node["inputs"]["prompt"] = prompt
+            node["inputs"]["prompt"] = prompt if node["inputs"].get("prompt") else negative
         elif ct == "KSampler":
             node["inputs"]["seed"] = int(seed)
             node["inputs"]["steps"] = CFG["moss_edit_steps"]
             node["inputs"]["cfg"] = CFG["moss_edit_cfg"]
-    # The negative prompt node is the one whose template text starts empty.
-    raw = json.loads(CFG["moss_edit_workflow"].read_text("utf-8"))
-    for nid, node in wf.items():
-        if node.get("class_type") == "TextEncodeMOSSImageEdit" and not raw[nid]["inputs"].get("prompt"):
-            node["inputs"]["prompt"] = negative
-    base = select_moss_base("edit")
+    base = base or select_moss_base("edit")
     return comfy_run(wf, base=base, timeout=CFG["moss_edit_timeout"], kind="edit")
-
-
-def apply_mask(original: bytes, edited: bytes, mask_bytes: bytes) -> bytes:
-    """OpenAI-style mask: transparent pixels are the editable area, opaque pixels stay untouched."""
-    import io
-    try:
-        from PIL import Image
-    except Exception:
-        return edited
-    try:
-        base = Image.open(io.BytesIO(original)).convert("RGBA")
-        edit = Image.open(io.BytesIO(edited)).convert("RGBA")
-        mask = Image.open(io.BytesIO(mask_bytes)).convert("RGBA").resize(edit.size)
-        base = base.resize(edit.size)
-        keep = mask.split()[3].point(lambda v: 255 if v >= 128 else 0)
-        out = Image.composite(base, edit, keep)
-        buf = io.BytesIO()
-        out.convert("RGB").save(buf, format="PNG")
-        return buf.getvalue()
-    except Exception:
-        return edited
 
 
 def derive_mask_texts(prompt: str) -> list[str]:
@@ -1068,38 +1055,6 @@ def _clean_mask_phrase(s: str) -> str:
     return parts[0].strip(" .,;:")
 
 
-def clip_mask(image_bytes: bytes, texts: list[str]) -> bytes | None:
-    url = CFG.get("mask_service_url", "").strip()
-    if not url or not texts:
-        return None
-    try:
-        import hashlib
-        key = hashlib.sha1(b"v3|clipseg-rd64-refined|" + image_bytes + b"|" + ",".join(texts).encode()).hexdigest()[:20]
-        cache = CFG["metrics_file"].parent / "masks" / (key + ".png")
-        if cache.is_file():
-            return cache.read_bytes()
-    except Exception:
-        cache = None
-    try:
-        body = json.dumps({"image_b64": base64.b64encode(image_bytes).decode(), "texts": texts}).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=120) as r:
-            dto = json.loads(r.read())
-        png = base64.b64decode(dto["mask_b64"])
-        try:
-            if cache is not None:
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache.with_suffix(".tmp")
-                tmp.write_bytes(png)
-                tmp.replace(cache)
-        except Exception:
-            pass
-        return png
-    except Exception as err:
-        log.warning("mask service failed: %s", err)
-        return None
-
-
 def sam_mask(image_bytes: bytes, box) -> bytes | None:
     url = CFG.get("mask_service_url", "").strip()
     if not url:
@@ -1133,16 +1088,6 @@ def sam_mask(image_bytes: bytes, box) -> bytes | None:
         return None
 
 
-def _exif_rgb(image_bytes: bytes):
-    import io
-    from PIL import Image, ImageOps
-    im = Image.open(io.BytesIO(image_bytes))
-    im = ImageOps.exif_transpose(im).convert("RGB")
-    buf = io.BytesIO()
-    im.save(buf, format="PNG")
-    return im, buf.getvalue()
-
-
 def _bbox16(mask_pil, img_w: int, img_h: int, threshold: int = 128, margin_frac: float = 0.10, min_margin: int = 16):
     bb = mask_pil.point(lambda v: 255 if v >= threshold else 0).getbbox()
     if not bb:
@@ -1151,17 +1096,17 @@ def _bbox16(mask_pil, img_w: int, img_h: int, threshold: int = 128, margin_frac:
     mx = max(min_margin, int((x2 - x1) * margin_frac))
     my = max(min_margin, int((y2 - y1) * margin_frac))
     x1 = max(0, x1 - mx); y1 = max(0, y1 - my); x2 = min(img_w, x2 + mx); y2 = min(img_h, y2 + my)
-    # snap size to multiples of 16 without moving content: grow, then shift inside image
-    w = ((x2 - x1 + 15) // 16) * 16
-    h = ((y2 - y1 + 15) // 16) * 16
-    w = min(w, (img_w // 16) * 16); h = min(h, (img_h // 16) * 16)
-    x1 = min(x1, img_w - w); y1 = min(y1, img_h - h)
-    x1 -= x1 % 16 if x1 + w < img_w else 0
-    x1 = max(0, x1); y1 = max(0, y1)
-    return (int(x1), int(y1), int(x1 + w), int(y1 + h))
+    # Retain edge pixels even when the image is not divisible by 16.
+    def bounds(lo, hi, limit):
+        size = min(limit, ((hi - lo + 15) // 16) * 16)
+        start = min(lo, limit - size)
+        return start, start + size
+    x1, x2 = bounds(x1, x2, img_w)
+    y1, y2 = bounds(y1, y2, img_h)
+    return x1, y1, x2, y2
 
 
-def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = None) -> bytes:
+def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = None, profile="quality") -> bytes:
     """Genuine masked inpainting with FLUX.1-Fill-dev (mask = alpha channel of the uploaded PNG)."""
     wf = json.loads(CFG["fill_workflow"].read_text("utf-8"))
     for node in wf.values():
@@ -1170,11 +1115,19 @@ def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = 
             node["inputs"]["image"] = image_name
         elif ct == "CLIPTextEncode" and node["inputs"].get("text"):
             node["inputs"]["text"] = prompt
+        elif ct == "UnetLoaderGGUF" and CFG["fill_models"][profile]:
+            node["inputs"]["unet_name"] = CFG["fill_models"][profile]
         elif ct == "FluxGuidance":
             node["inputs"]["guidance"] = CFG["fill_guidance"]
         elif ct == "KSampler":
             node["inputs"]["seed"] = int(seed)
             node["inputs"]["steps"] = int(steps or CFG["fill_steps"])
+    lora, strength = CFG["fill_loras"][profile]
+    if lora and strength:
+        sampler = next(node for node in wf.values() if node["class_type"] == "KSampler")
+        wf["fill_adapter"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": sampler["inputs"]["model"], "lora_name": lora, "strength_model": strength}}
+        sampler["inputs"]["model"] = ["fill_adapter", 0]
     return comfy_run(wf, base=CFG["moss_base"], timeout=CFG["fill_timeout"], kind="fill")
 
 
@@ -1210,8 +1163,7 @@ def to_fill_prompt(prompt: str) -> str:
     m = _re.search(r"\b(?:replace|change|swap|convert|turn|make)\b[^.;]*?\b(?:with|into|to)\s+(.+)$",
                    body, flags=_re.IGNORECASE)
     if not m:
-        m2 = _re.search(r"\b(?:remove|delete)\b[^.;]*", body, flags=_re.IGNORECASE)
-        return raw if not m2 else raw
+        return raw
     desc = m.group(1).strip(" .,;")
     # parentheses -> comma list:  "jeans (medium wash, fitted)" -> "jeans, medium wash, fitted"
     desc = _re.sub(r"\s*\(([^)]*)\)", lambda mm: ", " + mm.group(1), desc)
@@ -1223,211 +1175,165 @@ def to_fill_prompt(prompt: str) -> str:
     return desc
 
 
-def localized_moss_edit(image_bytes: bytes, prompt: str, negative: str, seed: int, tag: str, seg_prompt: str = "",
-                        steps_override: int | None = None):
-    """Masked, crop-and-stitch MOSS edit with artifacts + verification.
-
-    Returns (final_png_bytes, info_dict). Output keeps original pixels outside the mask.
-    """
-    import io
-    from PIL import Image, ImageFilter
-    import numpy as np
-    im, orig_png = _exif_rgb(image_bytes)
-    W, H = im.size
-    _dbg_mode = CFG.get("debug_artifacts", "always")
-    if _dbg_mode == "off":
-        import tempfile
-        dbg = Path(tempfile.mkdtemp(prefix="bridge-dbg-"))
-    else:
-        dbg = CFG["metrics_file"].parent / "debug" / tag
-        dbg.mkdir(parents=True, exist_ok=True)
-    (dbg / "original.png").write_bytes(orig_png)
-    info = {"orig": (W, H), "texts": [], "crop": None, "crop_dims": None, "gen_dims": None, "outside_changed": None}
-    # segmentation phrase is kept SEPARATE from the generation prompt
-    texts = [seg_prompt.strip()] if (seg_prompt or "").strip() else derive_mask_texts(prompt)
-    info["texts"] = texts
-    mask_pil = None
-    mask_png = rough_png = None
-    if texts:
-        rough_png = clip_mask(orig_png, texts)
-        if rough_png:
-            rm = Image.open(io.BytesIO(rough_png)).convert("L")
-            rb = rm.point(lambda v: 255 if v >= 90 else 0).getbbox()
-            if rb:
-                mask_png = sam_mask(orig_png, rb) or rough_png
-    if mask_png:
-        mask_pil = Image.open(io.BytesIO(mask_png)).convert("L").resize((W, H))
-        # adaptive mask expansion for explicitly looser/baggier silhouettes
-        import re as _re
-        if _re.search(r"\b(baggy|loose|oversized|oversize|wide|relaxed|flared|pleated|slouchy)\b", prompt, _re.IGNORECASE):
-            mask_pil = mask_pil.filter(ImageFilter.MaxFilter(21))
-            _mb = io.BytesIO()
-            mask_pil.save(_mb, format="PNG")
-            mask_png = _mb.getvalue()
-            log.info("adaptive mask expansion +10px for loose silhouette (baggy/loose wording)")
-        (dbg / "segmentation_mask.png").write_bytes(mask_png)
-        # overlay for visual inspection
-        ov = im.copy().convert("RGBA")
-        red = Image.new("RGBA", (W, H), (255, 0, 0, 0))
-        red.putalpha(mask_pil.point(lambda v: 110 if v >= 128 else 0))
-        Image.alpha_composite(ov, red).convert("RGB").save(dbg / "mask_overlay.png")
-        box = _bbox16(mask_pil, W, H)
-        info["crop"] = box
-        if box:
-            cw, ch = box[2] - box[0], box[3] - box[1]
-            info["crop_dims"] = (cw, ch)
-            crop_png_buf = io.BytesIO()
-            im.crop(box).save(crop_png_buf, format="PNG")
-            crop_png = crop_png_buf.getvalue()
-            (dbg / "cropped_input.png").write_bytes(crop_png)
-            backend = CFG.get("edit_backend", "moss")
-            if backend == "fluxfill":
-                # RGBA upload: RGB = crop pixels, A = SAM mask (InpaintModelConditioning input)
-                from PIL import ImageOps
-                crop_im = Image.open(io.BytesIO(crop_png)).convert("RGB")
-                mc = mask_pil.crop(box).point(lambda v: 255 if v >= 128 else 0)
-                rgba = crop_im.copy()
-                # ComfyUI LoadImage computes MASK = 1.0 - alpha; SAM white = editable garment,
-                # so alpha must be inverted (transparent over the garment).
-                rgba.putalpha(ImageOps.invert(mc))
-                abuf = io.BytesIO()
-                rgba.save(abuf, format="PNG")
-                cname = comfy_upload(abuf.getvalue(), f"fill_{uuid.uuid4().hex}.png", "image/png")
-            else:
-                cname = comfy_upload(crop_png, f"crop_{uuid.uuid4().hex}.png", "image/png")
-            log.info("crop-stitch[%s]: orig=%dx%d mask_texts=%s crop=%s upload=%dx%d backend=%s",
-                     tag, W, H, texts, box, cw, ch, backend)
-        else:
-            backend = "moss"
-            cname = comfy_upload(orig_png, f"full_{uuid.uuid4().hex}.png", "image/png")
-    else:
-        if os.environ.get("ALLOW_FULL_FALLBACK", "0") != "1":
-            raise InvokeError(422, "no segmentation mask (phrase extraction/segmentation failed); refusing silent full-image edit")
-        log.info("crop-stitch[%s]: no mask (texts=%s) -> full-image edit (explicitly allowed)", tag, texts)
-        box = None
-        backend = "moss"
-        cname = comfy_upload(orig_png, f"full_{uuid.uuid4().hex}.png", "image/png")
-
-    if box and backend == "fluxfill":
-        fill_prompt = to_fill_prompt(prompt)
-        if fill_prompt != prompt:
-            log.info("fill prompt[%s] converted: %r -> %r", tag, prompt[:120], fill_prompt[:200])
-        log.info("CLIPTextEncode prompt[%s] = %r", tag, fill_prompt)
-        raw = flux_fill_edit(fill_prompt, cname, seed, steps=steps_override)
-    else:
-        raw = moss_edit(prompt, negative, cname, seed)
-    (dbg / "raw_generation.png").write_bytes(raw)
-    gen = Image.open(io.BytesIO(raw)).convert("RGB")
-    info["gen_dims"] = gen.size
-    if box:
-        cw, ch = box[2] - box[0], box[3] - box[1]
-        # never stretch: align by exact dims; if MOSS rounded differently, center-crop
-        if gen.size != (cw, ch):
-            # inverse coordinate transform: generated pixels cover exactly the crop box
-            sx, sy = gen.size[0] / cw, gen.size[1] / ch
-            log.warning("crop-stitch[%s]: gen %s != crop %s -> inverse-transform resample (sx=%.4f sy=%.4f)",
-                        tag, gen.size, (cw, ch), sx, sy)
-            gen = gen.resize((cw, ch), Image.LANCZOS)
-        gen.save(dbg / "aligned_generation.png")
-        mask_crop = mask_pil.crop(box)
-        alpha = inward_alpha(mask_crop.point(lambda v: 255 if v >= 128 else 0), erode=5, blur=2.0)
-        base_crop = im.crop(box)
-        comp = Image.composite(gen, base_crop, alpha)
-        final = im.copy()
-        final.paste(comp, (box[0], box[1]))
-    else:
-        final = gen.resize((W, H))
-        final.save(dbg / "aligned_generation.png")
-    out_buf = io.BytesIO()
-    final.save(out_buf, format="PNG")
-    final_png = out_buf.getvalue()
-    (dbg / "final_composite.png").write_bytes(final_png)
-    # difference map vs original
-    a = np.asarray(im, dtype=np.int16); b = np.asarray(final, dtype=np.int16)
-    d = np.abs(a - b).max(axis=2)
-    Image.fromarray(np.clip(d * 8, 0, 255).astype(np.uint8)).save(dbg / "difference_map.png")
-    if mask_pil is not None:
-        info["outside_changed"] = unchanged_outside_mask(orig_png, final_png, mask_png)
-    info["changed_frac"] = float((d > 8).mean())
-    log.info("crop-stitch[%s]: orig=%s crop=%s gen=%s outside_changed=%.6f changed=%.3f → %s",
-             tag, info["orig"], info["crop"], info["gen_dims"], info["outside_changed"] or 0.0,
-             info["changed_frac"], dbg if _dbg_mode == "always" else "(artifacts " + _dbg_mode + ")")
-    if _dbg_mode in ("errors", "off"):
-        import shutil
-        shutil.rmtree(dbg, ignore_errors=True)
-    return final_png, info
+def variant_seed(seed, index):
+    return random.randint(0, SEED_MAX) if seed is None else (seed + index) & SEED_MAX
 
 
-def apply_prob_mask(original: bytes, edited: bytes, mask_png: bytes, threshold: int = 75) -> bytes:
-    """Composite: edited pixels inside the CLIPSeg mask, original pixels everywhere else."""
-    import io
+def segment_mask(original, texts):
+    import hashlib
+    url = CFG["mask_service_url"].rstrip("/")
+    if not url:
+        raise InvokeError(503, "Mask service is not configured")
+    key = hashlib.sha256(b"segment-v1" + json.dumps(texts).encode() + original).hexdigest()
+    path = CFG["metrics_file"].parent / "masks" / (key + ".png")
+    if path.exists():
+        return path.read_bytes()
+    body = json.dumps({"image_b64": base64.b64encode(original).decode(), "texts": texts}).encode()
+    req = urllib.request.Request(url + "/segment", data=body, headers={"Content-Type": "application/json"})
     try:
-        from PIL import Image, ImageFilter
-        orig = Image.open(io.BytesIO(original)).convert("RGB")
-        edit = Image.open(io.BytesIO(edited)).convert("RGB").resize(orig.size)
-        m = Image.open(io.BytesIO(mask_png)).convert("L").resize(orig.size)
-        b = m.point(lambda v: 255 if v >= threshold else 0).filter(ImageFilter.MaxFilter(25))
-        alpha = b.filter(ImageFilter.GaussianBlur(7))
-        out = Image.composite(edit, orig, alpha)
+        with urllib.request.urlopen(req, timeout=420) as response:
+            result = json.load(response)
+        if not result.get("refined"):
+            # Older mask servers treat unknown routes as CLIPSeg.
+            from PIL import Image
+            import io
+            rough = Image.open(io.BytesIO(base64.b64decode(result["mask_b64"]))).convert("L")
+            box = rough.point(lambda v: 255 if v >= 90 else 0).getbbox()
+            if not box:
+                return None
+            mask = sam_mask(original, box)
+            if not mask:
+                raise InvokeError(503, "SAM refinement failed")
+        else:
+            mask = base64.b64decode(result["mask_b64"], validate=True)
+    except (OSError, ValueError, KeyError) as err:
+        raise InvokeError(503, "Segmentation service failed") from err
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix("." + uuid.uuid4().hex)
+        tmp.write_bytes(mask)
+        tmp.replace(path)
+    except OSError:
+        log.warning("Could not cache segmentation")
+    return mask
+
+
+def fill_size(size, budget):
+    w, h = size
+    scale = min(1.0, (max(256, budget) / (w * h)) ** 0.5)
+    x, y = (max(16, int(side * scale) // 16 * 16) for side in size)
+    if x * y > budget:
+        if x >= y:
+            x = max(16, budget // (16 * y) * 16)
+        else:
+            y = max(16, budget // (16 * x) * 16)
+    return x, y
+
+
+def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, manual, profile):
+    import io
+    from PIL import Image, ImageChops, ImageFilter, ImageOps
+
+    start = time.monotonic()
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+    debug = CFG["debug_artifacts"] in ("1", "true", "all", "always")
+    folder = CFG["metrics_file"].parent / "debug" / tag
+    if debug:
+        folder.mkdir(parents=True, exist_ok=True)
+        im.save(folder / "original.png")
+
+    def png(image):
         buf = io.BytesIO()
-        out.save(buf, format="PNG")
+        image.save(buf, format="PNG", compress_level=2)
         return buf.getvalue()
-    except Exception as err:
-        log.warning("auto-mask composite failed: %s", err)
-        return edited
 
-
-def mask_bbox(mask_png: bytes, threshold: int = 90, margin_frac: float = 0.15, min_margin: int = 24):
-    import io
-    from PIL import Image
-    m = Image.open(io.BytesIO(mask_png)).convert("L")
-    bb = m.point(lambda v: 255 if v >= threshold else 0).getbbox()
-    if not bb:
-        return None
-    W, H = m.size
-    x1, y1, x2, y2 = bb
-    mx = max(min_margin, int((x2 - x1) * margin_frac))
-    my = max(min_margin, int((y2 - y1) * margin_frac))
-    x1 = max(0, x1 - mx); y1 = max(0, y1 - my); x2 = min(W, x2 + mx); y2 = min(H, y2 + my)
-    x1 -= x1 % 2; y1 -= y1 % 2; x2 -= x2 % 2; y2 -= y2 % 2
-    if x2 - x1 < 64 or y2 - y1 < 64:
-        return None
-    return (x1, y1, x2, y2)
-
-
-def paste_back_masked(original: bytes, edited_crop: bytes, mask_png: bytes, box) -> bytes:
-    """Paste the edited crop back into the original only inside the feathered mask."""
-    import io
-    from PIL import Image, ImageFilter
-    orig = Image.open(io.BytesIO(original)).convert("RGB")
-    edit = Image.open(io.BytesIO(edited_crop)).convert("RGB")
-    x1, y1, x2, y2 = box
-    cw, ch = x2 - x1, y2 - y1
-    edit_rs = edit.resize((cw, ch))
-    mask = Image.open(io.BytesIO(mask_png)).convert("L").crop(box).resize((cw, ch))
-    alpha = mask.point(lambda v: 255 if v >= 90 else 0).filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(3))
-    base_crop = orig.crop(box)
-    comp = Image.composite(edit_rs, base_crop, alpha)
-    out = orig.copy()
-    out.paste(comp, (x1, y1))
-    buf = io.BytesIO()
-    out.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def unchanged_outside_mask(original: bytes, result: bytes, mask_png: bytes, threshold: int = 90) -> float:
-    """Fraction of pixels outside the mask that differ from the original (0.0 = identical)."""
-    import io
-    import numpy as np
-    from PIL import Image
-    o = np.asarray(Image.open(io.BytesIO(original)).convert("RGB"), dtype=np.int16)
-    r = np.asarray(Image.open(io.BytesIO(result)).convert("RGB"), dtype=np.int16)
-    if o.shape != r.shape:
-        return -1.0
-    m = np.asarray(Image.open(io.BytesIO(mask_png)).convert("L").resize((o.shape[1], o.shape[0])), dtype=np.uint8)
-    outside = m < threshold
-    diff = np.abs(o - r).max(axis=2) > 0
-    return float(diff[outside].mean()) if outside.any() else 0.0
+    mask = None
+    if manual:
+        try:
+            supplied = ImageOps.exif_transpose(Image.open(io.BytesIO(manual)))
+            if supplied.size != im.size or ("A" not in supplied.getbands() and "transparency" not in supplied.info):
+                raise InvokeError(400, "Provide an alpha mask matching the oriented image size")
+            mask = ImageOps.invert(supplied.convert("RGBA").getchannel("A"))
+        except (ValueError, OSError) as err:
+            raise InvokeError(400, "Invalid mask") from err
+    elif CFG["auto_mask"]:
+        texts = [seg_prompt.strip()] if seg_prompt.strip() else derive_mask_texts(prompt)
+        if texts:
+            data = segment_mask(png(im), texts)
+            if data:
+                mask = Image.open(io.BytesIO(data)).convert("L")
+                if mask.size != im.size:
+                    raise InvokeError(502, "Segmentation dimensions do not match")
+                if re.search(r"\b(baggy|loose|oversized|oversize|wide|relaxed|flared|pleated|slouchy)\b", prompt, re.I):
+                    mask = mask.filter(ImageFilter.MaxFilter(21))
+    if mask is not None:
+        mask = mask.point(lambda v: 255 if v >= 128 else 0)
+    box = _bbox16(mask, *im.size) if mask is not None else None
+    if not box and (manual or not CFG["allow_full"]):
+        raise InvokeError(422, "No editable region. Supply a transparent mask or segmentation_prompt.")
+    segmented = time.monotonic()
+    fill = bool(box and CFG["edit_backend"] == "fluxfill")
+    base = CFG["moss_base"] if fill else select_moss_base("edit")
+    crop = im.crop(box) if box else im
+    upload = crop
+    if box:
+        region = mask.crop(box)
+        alpha = region if manual else inward_alpha(region)
+        if not alpha.getbbox():
+            alpha = region
+        if debug:
+            mask.save(folder / "segmentation_mask.png")
+            crop.save(folder / "cropped_input.png")
+        if fill:
+            size = fill_size(crop.size, CFG["budgets"][profile])
+            upload = crop.resize(size, Image.Resampling.LANCZOS)
+            scaled = region.resize(size, Image.Resampling.NEAREST)
+            if not scaled.getbbox():
+                raise InvokeError(422, "Mask too small for selected resolution")
+            upload.putalpha(ImageOps.invert(scaled))
+    name = comfy_upload(png(upload), "input.png", "image/png", base=base)
+    ready = time.monotonic()
+    images = []
+    for i in range(n):
+        actual_seed = variant_seed(seed, i)
+        before = time.monotonic()
+        if fill:
+            raw = flux_fill_edit(to_fill_prompt(prompt), name, actual_seed, CFG["presets"][profile], profile)
+        else:
+            raw = moss_edit(prompt, negative, name, actual_seed, base=base)
+        received = time.monotonic()
+        gen = Image.open(io.BytesIO(raw)).convert("RGB")
+        if gen.size != crop.size:
+            gen = gen.resize(crop.size, Image.Resampling.LANCZOS)
+        final = gen
+        if box:
+            comp = Image.composite(gen, crop, alpha)
+            diff = ImageChops.difference(comp, crop)
+            if Image.composite(diff, Image.new("RGB", crop.size), ImageOps.invert(region)).getbbox():
+                raise InvokeError(500, "Outside-mask verification failed")
+            final = im.copy()
+            final.paste(comp, box)
+        result = png(final)
+        images.append(result)
+        if debug:
+            (folder / f"{i}_raw.png").write_bytes(raw)
+            (folder / f"{i}_final.png").write_bytes(result)
+            ImageChops.difference(im, final).save(folder / f"{i}_difference.png")
+        end = time.monotonic()
+        log.info("edit_metrics %s", json.dumps({
+            "tag": tag, "variant": i, "seed": actual_seed, "profile": profile,
+            "backend": "fluxfill" if fill else "moss", "upload_size": upload.size,
+            "steps": CFG["presets"][profile] if fill else CFG["moss_edit_steps"],
+            "model": (CFG["fill_models"][profile] or "workflow") if fill else "moss",
+            "adapter": CFG["fill_loras"][profile] if fill else [CFG["moss_edit_lora"], CFG["moss_edit_lora_strength"]],
+            "outside_changed": 0 if box else None,
+            "mask_and_decode_ms": round((segmented-start)*1000) if not i else 0,
+            "prepare_upload_ms": round((ready-segmented)*1000) if not i else 0,
+            "comfy_ms": round((received-before)*1000),
+            "composite_output_ms": round((end-received)*1000),
+            "elapsed_ms": round((end-start)*1000),
+        }))
+    return images
 
 
 def moss_t2i(prompt: str, negative: str, width: int, height: int, seed: int) -> bytes:
@@ -1712,25 +1618,25 @@ class Handler(BaseHTTPRequestHandler):
             )
             if use_moss:
                 moss_neg = negative or CFG["moss_negative"]
-                for _ in range(n):
+                for i in range(n):
                     images.append(
-                        moss_t2i(prompt, moss_neg, width, height, random.randint(0, SEED_MAX) if seed is None else seed)
+                        moss_t2i(prompt, moss_neg, width, height, variant_seed(seed, i))
                     )
             elif CFG.get("comfy_t2i"):
-                for _ in range(n):
+                for i in range(n):
                     images.append(
-                        comfy_t2i(prompt, width, height, random.randint(0, SEED_MAX) if seed is None else seed)
+                        comfy_t2i(prompt, width, height, variant_seed(seed, i))
                     )
             else:
                 if CFG.get("comfy_base"):
                     comfy_free()
-                for _ in range(n):
+                for i in range(n):
                     image, _name = generate_one(
                         prompt,
                         negative,
                         width,
                         height,
-                        random.randint(0, SEED_MAX) if seed is None else seed,
+                        variant_seed(seed, i),
                     )
                     images.append(image)
         except InvokeError as err:
@@ -1865,26 +1771,29 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 use_moss_edit = bool(CFG.get("moss_edit") and CFG.get("moss_base"))
                 images = []
-                tag = time.strftime("%H%M%S") + "-" + uuid.uuid4().hex[:4]
+                tag = time.strftime("%H%M%S") + "-" + uuid.uuid4().hex
                 if use_moss_edit:
                     log.info("edit preset=%s steps=%s model_field=%r", _profile, _steps_override, _model_field)
-                    for i in range(n):
-                        seed_v = random.randint(0, SEED_MAX) if seed is None else seed
-                        neg = negative or CFG["moss_edit_negative"]
-                        if mask_bytes:
-                            cname = comfy_upload(image_bytes, f"manual_{uuid.uuid4().hex}.png", "image/png")
-                            out_bytes = moss_edit(prompt, neg, cname, seed_v)
-                            out_bytes = apply_mask(image_bytes, out_bytes, mask_bytes)
-                            images.append(out_bytes)
-                        else:
-                            out_bytes, _info = localized_moss_edit(image_bytes, prompt, neg, seed_v, tag if n == 1 else f"{tag}-{i}",
-                                                                    seg_prompt=seg_prompt, steps_override=_steps_override)
-                            images.append(out_bytes)
+                    try:
+                        images = localized_edits(
+                            image_bytes, prompt, negative or CFG["moss_edit_negative"],
+                            seed, n, tag, seg_prompt, mask_bytes, _profile)
+                    except Exception:
+                        if CFG["debug_artifacts"] == "errors":
+                            folder = CFG["metrics_file"].parent / "debug" / tag
+                            try:
+                                folder.mkdir(parents=True, exist_ok=True)
+                                (folder / "original.bin").write_bytes(image_bytes)
+                                if mask_bytes:
+                                    (folder / "mask.bin").write_bytes(mask_bytes)
+                            except OSError:
+                                log.warning("Cannot write debug input for %s", tag)
+                        raise
                 else:
                     cname = comfy_upload(image_bytes, image_part.get("filename") or "input.png",
                                          image_part.get("content_type") or "image/png")
-                    for _ in range(n):
-                        images.append(comfy_edit(prompt, cname, random.randint(0, SEED_MAX) if seed is None else seed))
+                    for i in range(n):
+                        images.append(comfy_edit(prompt, cname, variant_seed(seed, i)))
                 if not use_moss_edit:
                     comfy_free()  # Kontext needs ~19 GB; give the VRAM back
             except InvokeError as err:
@@ -1921,13 +1830,13 @@ class Handler(BaseHTTPRequestHandler):
             mask_name = None
             if mask_png is not None:
                 mask_name = invoke_upload(mask_png, "mask.png", "image/png", None, "mask")
-            for _ in range(n):
+            for i in range(n):
                 image, _name = generate_one(
                     prompt,
                     negative,
                     width,
                     height,
-                    random.randint(0, SEED_MAX) if seed is None else seed,
+                    variant_seed(seed, i),
                     init_image=image_name,
                     strength=strength,
                     mask_image=mask_name,

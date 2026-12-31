@@ -65,11 +65,54 @@ docs/VPS.md                   VPS + Open WebUI setup
 | `balanced` | 16 | 30 | same |
 | `quality` (default) | 24 | 30 | same — approved configuration |
 
-Pipeline for every edit: independent SAM segmentation phrase → CLIPSeg + SAM mask (cached) →
-16-aligned crop with 10 % margin (adaptive +10 px for baggy/loose wording) → RGBA upload with
-inverted alpha (ComfyUI `LoadImage mask = 1-alpha`) → InpaintModelConditioning →
-FLUX Fill → decode → inward-feathered alpha clamped to the binary mask → paste back →
-`outside_changed = 0.000000` check → debug artifacts in `state/debug/<tag>/`.
+## Masked edits and deployment
+
+Update the GPU mask service and VPS bridge after draining running jobs. Copy the
+new files as described in [VPS setup](docs/VPS.md) and restart the respective
+processes. Running setup alone does not restart an existing listener.
+Keep your existing secrets. Review the additions in bridge/bridge.env.example.
+
+- Supply a same-size alpha mask (transparent = edit), or a segmentation_prompt.
+  Both use the selected edit backend. Only automatic masks get silhouette expansion
+  and inward feathering. Empty masks return 422 without requesting generation.
+  ALLOW_FULL_FALLBACK=1 opts into full-image MOSS when no automatic region
+  is available. Service failures still return an error.
+- The GPU host combines CLIPSeg and SAM at /segment. CPU is the default.
+  Set MASK_DEVICE=cuda or auto on the mask process to test GPU inference.
+  Auto checks CUDA availability only. It does not check shared slot occupancy.
+- Fill crops have pixel budgets of 650000 / 1000000 / 1500000 for fast /
+  balanced / quality. The final image keeps its original size. The bridge
+  checks outside-mask pixels before PNG encoding. Variants reuse the upload
+  and use successive seeds modulo 2^32. Generation is sequential.
+- DEBUG_ARTIFACTS=always (or all) saves private images under state/debug. The errors mode saves failed inputs only. Default is off.
+  Monitor disk usage and rotate ComfyUI inputs and outputs, cached masks and
+  debug directories separately. Never purge inputs used by active jobs.
+- Optional model downloads on the GPU host (roughly 23 GB extra):
+  `FILL_EXTRA_QUANTS="Q6_K Q8_0" bash setup.sh`. Downloads resume in .part
+  files and are renamed when complete. MODEL_SHA256_FILE optionally specifies
+  a sha256sum manifest covering every requested model by basename. Without it,
+  existing nonempty files are trusted.
+- Set FILL_MODEL_QUALITY=flux1-fill-dev-Q8_0.gguf on the bridge to test Q8.
+  The same suffixes FAST, BALANCED and QUALITY work for FILL_MODEL, FILL_PIXELS,
+  FILL_LORA and FILL_LORA_STRENGTH. Only select installed compatible adapters.
+  No Fill adapter is enabled by default. Keep the existing Q4 workflow as a baseline.
+
+## Verification
+
+Run `python -m unittest discover -s tests -v` from the repository root with
+Pillow, NumPy and websockets installed. Model calls are simulated.
+
+For live measurements, export BRIDGE_API_KEY and run on the trusted VPS with
+an input photo. This submits 12 real jobs by default, including one warmup per
+profile. The output directory contains private PNGs and results.jsonl.
+Compare runs with identical prompts, seeds and resolution budgets when changing weights.
+Bridge log entries named edit_metrics separate preprocessing, upload, ComfyUI
+(including queue and result download) and output processing.
+
+```bash
+python bridge/benchmark.py photo.png --url http://172.16.0.1:3085/v1 \
+  --segment "trousers" --prompt "photorealistic blue denim jeans"
+```
 
 ## Notes / gotchas encoded here
 
@@ -78,7 +121,7 @@ FLUX Fill → decode → inward-feathered alpha clamped to the binary mask → p
   `input_boxes` per call; use `post_process_masks(..., reshaped_input_sizes)`.
 - FLUX Fill takes **positive descriptions**, not editing instructions (`to_fill_prompt`).
 - Segmentation phrase is a separate field (`segmentation_prompt`), never taken from a pure
-  description prompt (otherwise no mask → full-image fallback).
+  description prompt (otherwise no mask → HTTP 422 by default).
 - Never restart the bridge while a generation is in flight.
 - HaiShare shared GPUs: `HAISHARE_IDLE_RELEASE_DWELL_MS` / `HAISHARE_LOAD_HOLD_MS` (see
   `start_comfy.sh`) prolong the GPU window across idle gaps; forced preemption still happens.
