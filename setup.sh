@@ -44,11 +44,13 @@ git -C "$COMFY/custom_nodes/ComfyUI-GGUF" checkout -q "$GGUF_NODE_COMMIT" || tru
 echo "== [5/6] Model downloads (~35 GB total)"
 mkdir -p "$COMFY/models/unet" "$COMFY/models/diffusion_models" "$COMFY/models/text_encoders" \
          "$COMFY/models/vae" "$COMFY/models/loras" "$COMFY/user/default/workflows"
-dl() { # dl <url> <dest>
-  local url="$1" dest="$2"
-  if [ -f "$dest" ]; then echo "  ok: $(basename "$dest")"; return 0; fi
+dl() { # dl <url> <dest>  (resume into .part, atomic rename, never trust a partial file)
+  local url="$1" dest="$2" part="$2.part"
+  if [ -s "$dest" ]; then echo "  ok: $(basename "$dest")"; return 0; fi
   echo "  get: $(basename "$dest")"
-  curl -fL -C - --retry 5 --connect-timeout 25 -sS -o "$dest" "$url"
+  curl -fL -C - --retry 5 --connect-timeout 25 -sS -o "$part" "$url"
+  [ -s "$part" ] || { echo "download failed: $dest"; exit 1; }
+  mv -f "$part" "$dest"
 }
 MOSS=https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095
 dl "$MOSS/diffusion_models/moss_image_sft_int8_convrot.safetensors" "$COMFY/models/diffusion_models/moss_image_sft_int8_convrot.safetensors"

@@ -100,6 +100,7 @@ def _build_config() -> dict:
         "fill_steps": int(os.environ.get("FILL_STEPS", "24")),
         "fill_guidance": float(os.environ.get("FILL_GUIDANCE", "30")),
         "fill_timeout": float(os.environ.get("FILL_TIMEOUT_S", "1800")),
+        "debug_artifacts": os.environ.get("DEBUG_ARTIFACTS", "always").strip().lower(),
         "presets": {"fast": int(os.environ.get("PRESET_FAST_STEPS", "12")),
                     "balanced": int(os.environ.get("PRESET_BALANCED_STEPS", "16")),
                     "quality": int(os.environ.get("PRESET_QUALITY_STEPS", "24"))},
@@ -829,6 +830,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
     deadline = t_submit + (timeout or CFG["timeout"])
     types = {str(k): (v or {}).get("class_type") for k, v in wf.items()}
     stop = threading.Event()
+    done_ev = threading.Event()
     ws = None
     try:
         from websockets.sync.client import connect as ws_connect
@@ -879,6 +881,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                     _job_state_update(pid, kind, node=nid, node_type=types.get(nid or ""))
                 elif mt in ("execution_success", "execution_error", "execution_interrupted"):
                     _job_state_update(pid, kind, state="COMPLETED" if mt == "execution_success" else "FAILED")
+                    done_ev.set()
                     return
         except Exception:
             log.exception("ws monitor loop failed")
@@ -938,6 +941,9 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                                       gpu_wait=cur_state in (None, "QUEUED", "RUNNING"))
             except InvokeError:
                 pass
+            if done_ev.is_set():
+                time.sleep(0.05)   # WS terminal event: fetch history immediately
+                continue
             time.sleep(2.5)
     finally:
         stop.set()
@@ -1228,13 +1234,19 @@ def localized_moss_edit(image_bytes: bytes, prompt: str, negative: str, seed: in
     import numpy as np
     im, orig_png = _exif_rgb(image_bytes)
     W, H = im.size
-    dbg = CFG["metrics_file"].parent / "debug" / tag
-    dbg.mkdir(parents=True, exist_ok=True)
+    _dbg_mode = CFG.get("debug_artifacts", "always")
+    if _dbg_mode == "off":
+        import tempfile
+        dbg = Path(tempfile.mkdtemp(prefix="bridge-dbg-"))
+    else:
+        dbg = CFG["metrics_file"].parent / "debug" / tag
+        dbg.mkdir(parents=True, exist_ok=True)
     (dbg / "original.png").write_bytes(orig_png)
     info = {"orig": (W, H), "texts": [], "crop": None, "crop_dims": None, "gen_dims": None, "outside_changed": None}
     # segmentation phrase is kept SEPARATE from the generation prompt
     texts = [seg_prompt.strip()] if (seg_prompt or "").strip() else derive_mask_texts(prompt)
     info["texts"] = texts
+    mask_pil = None
     mask_png = rough_png = None
     if texts:
         rough_png = clip_mask(orig_png, texts)
@@ -1280,19 +1292,21 @@ def localized_moss_edit(image_bytes: bytes, prompt: str, negative: str, seed: in
                 rgba.putalpha(ImageOps.invert(mc))
                 abuf = io.BytesIO()
                 rgba.save(abuf, format="PNG")
-                cname = comfy_upload(abuf.getvalue(), "fill_in.png", "image/png")
+                cname = comfy_upload(abuf.getvalue(), f"fill_{uuid.uuid4().hex}.png", "image/png")
             else:
-                cname = comfy_upload(crop_png, "edit_crop.png", "image/png")
+                cname = comfy_upload(crop_png, f"crop_{uuid.uuid4().hex}.png", "image/png")
             log.info("crop-stitch[%s]: orig=%dx%d mask_texts=%s crop=%s upload=%dx%d backend=%s",
                      tag, W, H, texts, box, cw, ch, backend)
         else:
             backend = "moss"
-            cname = comfy_upload(orig_png, "edit_full.png", "image/png")
+            cname = comfy_upload(orig_png, f"full_{uuid.uuid4().hex}.png", "image/png")
     else:
-        log.info("crop-stitch[%s]: no mask (texts=%s) -> full-image edit (limitation)", tag, texts)
+        if os.environ.get("ALLOW_FULL_FALLBACK", "0") != "1":
+            raise InvokeError(422, "no segmentation mask (phrase extraction/segmentation failed); refusing silent full-image edit")
+        log.info("crop-stitch[%s]: no mask (texts=%s) -> full-image edit (explicitly allowed)", tag, texts)
         box = None
         backend = "moss"
-        cname = comfy_upload(orig_png, "edit_full.png", "image/png")
+        cname = comfy_upload(orig_png, f"full_{uuid.uuid4().hex}.png", "image/png")
 
     if box and backend == "fluxfill":
         fill_prompt = to_fill_prompt(prompt)
@@ -1337,7 +1351,10 @@ def localized_moss_edit(image_bytes: bytes, prompt: str, negative: str, seed: in
     info["changed_frac"] = float((d > 8).mean())
     log.info("crop-stitch[%s]: orig=%s crop=%s gen=%s outside_changed=%.6f changed=%.3f → %s",
              tag, info["orig"], info["crop"], info["gen_dims"], info["outside_changed"] or 0.0,
-             info["changed_frac"], dbg)
+             info["changed_frac"], dbg if _dbg_mode == "always" else "(artifacts " + _dbg_mode + ")")
+    if _dbg_mode in ("errors", "off"):
+        import shutil
+        shutil.rmtree(dbg, ignore_errors=True)
     return final_png, info
 
 
@@ -1855,7 +1872,7 @@ class Handler(BaseHTTPRequestHandler):
                         seed_v = random.randint(0, SEED_MAX) if seed is None else seed
                         neg = negative or CFG["moss_edit_negative"]
                         if mask_bytes:
-                            cname = comfy_upload(image_bytes, "edit_in.png", "image/png")
+                            cname = comfy_upload(image_bytes, f"manual_{uuid.uuid4().hex}.png", "image/png")
                             out_bytes = moss_edit(prompt, neg, cname, seed_v)
                             out_bytes = apply_mask(image_bytes, out_bytes, mask_bytes)
                             images.append(out_bytes)
