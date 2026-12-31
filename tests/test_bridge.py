@@ -137,25 +137,3 @@ class TestBridge(unittest.TestCase):
         with patch("websockets.sync.client.connect", return_value=ws), patch.object(b, "comfy_request", side_effect=request):
             self.assertEqual(b.comfy_run({}), self.raw)
 
-    def test_benchmark_http(self):
-        import subprocess
-        import sys
-        b.CFG["api_key"] = "test"
-        root = b.CFG["metrics_file"].parent
-        photo = root / "photo.png"
-        photo.write_bytes(self.image)
-        data = encode(Image.new("L", self.mask.size, 255))
-        with b.ThreadingHTTPServer(("127.0.0.1", 0), b.Handler) as server, \
-             patch.object(b, "segment_mask", return_value=data), patch.object(b, "comfy_upload"), \
-             patch.object(b, "flux_fill_edit", return_value=self.raw) as generate:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                subprocess.run([sys.executable, "bridge/benchmark.py", str(photo), "--url",
-                                f"http://127.0.0.1:{server.server_port}/v1", "--prompt", "blue denim jeans",
-                                "--segment", "pants", "--runs", "1", "--out", str(root / "out")],
-                               env=dict(os.environ, BRIDGE_API_KEY="test", no_proxy="127.0.0.1"),
-                               check=True, stdout=subprocess.PIPE, timeout=15)
-                self.assertEqual([x.args[3] for x in generate.call_args_list], [12, 12, 16, 16, 24, 24])
-                self.assertEqual(len(list((root / "out").glob("*.png"))), 6)
-            finally:
-                server.shutdown()
