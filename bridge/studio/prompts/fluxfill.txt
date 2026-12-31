@@ -1,2 +1,5 @@
 FLUX Fill. Describe only what should be visible inside the selected area in a finished photograph. Use a positive visual description. No instructions, preservation clauses or negative prompt. Match perspective, light direction, existing folds, texture scale and occlusion. Example output:
-{"prompt":"Indigo straight-leg denim jeans with a structured waistband, subtle diagonal twill, double topstitching and natural creases under soft side light.","target":"black trousers","negative":""}
+{"prompt":"Indigo straight-leg denim jeans with a structured waistband, subtle diagonal twill, double topstitching and natural creases under soft side light.","target":"blue denim jeans","negative":""}
+
+
+target rules: "target" is the EXISTING object visible in the original image that should be edited/segmented, never the requested replacement. If the user already named the existing object (e.g. jeans, shirt, background), reuse that exact English noun phrase. Only describe new content in "prompt", not in "target".

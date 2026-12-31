@@ -92,6 +92,8 @@ class Telemetry(threading.Thread):
         self.ssh_target = ssh_target or os.environ.get("BENCH_SSH_TARGET")
         self.ssh_port = str(ssh_port or os.environ.get("BENCH_SSH_PORT", "22"))
         self.password = password or os.environ.get("BENCH_SSH_PASS")
+        self.key = os.environ.get("BENCH_SSH_KEY")
+        self.known_hosts = os.environ.get("BENCH_SSH_KNOWN_HOSTS", "/root/.ssh/known_hosts_gpu3")
         self.interval = interval
         self.samples = []
         self.lock = threading.Lock()
@@ -99,14 +101,19 @@ class Telemetry(threading.Thread):
         self.proc = None
 
     def run(self):
-        if not (self.ssh_target and self.password):
+        if not self.ssh_target or not (self.key or self.password):
             return
         remote = ("while true; do nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu,"
                   "utilization.memory,temperature.gpu,power.draw,clocks.sm,clocks.mem "
                   f"--format=csv,noheader,nounits; sleep {self.interval}; done")
-        env = dict(os.environ, SSHPASS=self.password)
-        cmd = ["sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
-               "-p", self.ssh_port, self.ssh_target, remote]
+        ssh_base = ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + self.known_hosts,
+                    "-o", "ConnectTimeout=10", "-p", self.ssh_port]
+        env = dict(os.environ)
+        if self.key:
+            cmd = ssh_base + ["-i", self.key, "-o", "BatchMode=yes", self.ssh_target, remote]
+        else:
+            env["SSHPASS"] = self.password
+            cmd = ["sshpass", "-e"] + ssh_base + [self.ssh_target, remote]
         try:
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          text=True, env=env, bufsize=1)
@@ -228,6 +235,8 @@ def run_one(comfy, wf_base, model_file, steps, seed, image_name, prompt, timeout
                     if nid is not None:
                         if prof["cur"] is not None and prof["cur_t"] is not None:
                             prof["nodes"][prof["cur"]] = prof["nodes"].get(prof["cur"], 0.0) + (now - prof["cur_t"]) * 1000
+                            if prof["cur"] in ks_ids and prof["ks_end"] is None:
+                                prof["ks_end"] = now
                         prof["cur"] = str(nid); prof["cur_t"] = now
                         if str(nid) in ks_ids:
                             prof["ks_start"] = now
@@ -297,10 +306,12 @@ def run_one(comfy, wf_base, model_file, steps, seed, image_name, prompt, timeout
                     met = {
                         "prompt_id": pid,
                         "exec_s": exec_s,
-                        "exec_local_s": round((t_end - prof["exec_start"]), 1) if prof["exec_start"] else None,
+                        "exec_local_s": (round(prof["exec_end"] - prof["exec_start"], 1)
+                                         if prof["exec_start"] and prof["exec_end"] else None),
                         "queue_wait_s": round(max(0.0, ts / 1000.0 - t_submit_epoch), 1) if ts else None,
                         "ws_events": bool(prof["ws"]),
                         "cached_nodes": prof["cached"],
+                        "ksampler_cached": any(k in ks_ids for k in prof["cached"]),
                         "node_ms": bytype,
                         "sampling_s": (round((prof["ks_end"] - prof["ks_start"]), 2) if prof["ks_start"] and prof["ks_end"] else None),
                         "first_progress_latency_s": (round(prof["steps"][0]["t"] - prof["ks_start"], 2)
@@ -415,8 +426,8 @@ def main():
     tel = None
     if not a.no_telemetry and os.environ.get("BENCH_SSH_TARGET") and os.environ.get("BENCH_SSH_PASS"):
         tel = Telemetry(); tel.start()
-    for steps in a.steps:
-        for seed in a.seeds:
+    for seed in a.seeds:
+        for steps in a.steps:
             for spec in a.models:
                 label, model_file = spec.split("=", 1)
                 key = f"{label}_s{steps}_seed{seed}"
@@ -424,6 +435,8 @@ def main():
                 if can_resume(out, key, done.get(key), fp):
                     print(f"SKIP (resume validated, no upload, no GPU) {key}", flush=True)
                     continue
+                t_sub0 = time.monotonic()
+                pre = tel.window(t_sub0 - 3.0, t_sub0) if tel else {"available": False}
                 name = upload_png(comfy, rgba_bytes, f"bench_{uuid.uuid4().hex}.png")
                 t_job0 = time.monotonic()
                 try:
@@ -445,6 +458,9 @@ def main():
                        "execution_s": met.get("exec_s"),
                        "queue_wait_s": met.get("queue_wait_s"),
                        "ws_events": met.get("ws_events"),
+                       "ksampler_cached": met.get("ksampler_cached"),
+                       "excluded_from_timing": bool(met.get("ksampler_cached")),
+                       "exec_local_s": met.get("exec_local_s"),
                        "cached_nodes": met.get("cached_nodes"),
                        "node_ms": met.get("node_ms"),
                        "sampling_s": met.get("sampling_s"),
@@ -457,10 +473,11 @@ def main():
                        "download_ms": met.get("download_ms"),
                        "prompt_id": met.get("prompt_id"),
                        "telemetry_available": tele.get("available"),
-                       "baseline_vram_mb": tele.get("baseline_vram_mb"),
+                       "baseline_vram_mb": pre.get("median_vram_mb") if pre.get("available") else None,
+                       "baseline_samples": pre.get("samples") if pre.get("available") else None,
                        "peak_observed_vram_mb": tele.get("peak_observed_vram_mb"),
-                       "vram_delta_mb": (round(tele["peak_observed_vram_mb"] - tele["baseline_vram_mb"], 1)
-                                         if tele.get("peak_observed_vram_mb") is not None and tele.get("baseline_vram_mb") is not None else None),
+                       "vram_delta_mb": (round(tele["peak_observed_vram_mb"] - pre["median_vram_mb"], 1)
+                                         if tele.get("peak_observed_vram_mb") is not None and pre.get("median_vram_mb") is not None else None),
                        "gpu_utilization_median": tele.get("gpu_utilization_median"),
                        "temp_c_max": tele.get("temp_c_max"), "power_w_median": tele.get("power_w_median"),
                        "sm_clock_mhz_median": tele.get("sm_clock_mhz_median"),
