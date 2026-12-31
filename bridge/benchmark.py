@@ -52,7 +52,7 @@ def upload_png(comfy: str, png: bytes, name: str) -> str:
 
 
 def run_one(comfy: str, wf_base: dict, model_file: str, steps: int, seed: int, image_name: str,
-            timeout: float = 3600.0):
+            prompt: str, timeout: float = 3600.0):
     wf = json.loads(json.dumps(wf_base))
     for node in wf.values():
         ct = node.get("class_type"); ins = node.get("inputs", {})
@@ -60,9 +60,17 @@ def run_one(comfy: str, wf_base: dict, model_file: str, steps: int, seed: int, i
             ins["unet_name"] = model_file
         elif ct == "LoadImage":
             ins["image"] = image_name
+        elif ct == "CLIPTextEncode" and ins.get("text"):
+            ins["text"] = prompt
         elif ct == "KSampler":
             ins["steps"] = int(steps); ins["seed"] = int(seed)
+    # sanity: the prompt must really be in the submitted workflow
+    actual = [n["inputs"]["text"] for n in wf.values()
+              if n.get("class_type") == "CLIPTextEncode" and n["inputs"].get("text")]
+    if actual != [prompt]:
+        raise RuntimeError("prompt patch failed in workflow")
     cid = uuid.uuid4().hex
+    t_submit_epoch = time.time()
     t0 = time.time()
     q = post_json(comfy + "/prompt", {"prompt": wf, "client_id": cid})
     pid = q["prompt_id"]
@@ -83,7 +91,15 @@ def run_one(comfy: str, wf_base: dict, model_file: str, steps: int, seed: int, i
                                                  "type": img.get("type", "output")})
                     with urllib.request.urlopen(f"{comfy}/view?{qs}", timeout=120) as r:
                         data = r.read()
-                    return data, wf, round(time.time() - t0, 1)
+                    # timing split from ComfyUI history message timestamps (ms epoch)
+                    exec_s = None; queue_wait_s = None
+                    msgs = st.get("messages") or []
+                    t_start = next((d.get("timestamp") for ev, d in msgs if ev == "execution_start"), None)
+                    t_end = next((d.get("timestamp") for ev, d in msgs if ev == "execution_success"), None)
+                    if t_start and t_end:
+                        exec_s = round((t_end - t_start) / 1000.0, 1)
+                        queue_wait_s = round(max(0.0, t_start / 1000.0 - t_submit_epoch), 1)
+                    return data, wf, round(time.time() - t0, 1), exec_s, queue_wait_s, pid
         time.sleep(2.5)
     raise TimeoutError("benchmark job timed out")
 
@@ -152,9 +168,14 @@ def main():
     orig = Image.open(a.original).convert("RGB")
     mask_full = Image.open(a.mask).convert("L")
     crop = orig.crop(box)
+    mc0 = mask_full.crop(box).point(lambda v: 255 if v >= 128 else 0)
+    _mb = io.BytesIO(); mc0.save(_mb, format="PNG")
+    _cb = io.BytesIO(); crop.save(_cb, format="PNG")
     meta = {"fixed_inference_resolution": list(crop.size), "crop": list(box),
             "input_sha256": sha256_bytes(Path(a.original).read_bytes()),
             "mask_sha256": sha256_bytes(Path(a.mask).read_bytes()),
+            "mask_binary_crop_sha256": sha256_bytes(_mb.getvalue()),
+            "cropped_input_sha256": sha256_bytes(_cb.getvalue()),
             "prompt_sha256": sha256_bytes(a.prompt.encode()), "prompt": a.prompt,
             "models": a.models, "steps": a.steps, "seeds": a.seeds}
     (out / "benchmark_meta.json").write_text(json.dumps(meta, indent=1))
@@ -165,26 +186,39 @@ def main():
     crop.save(out / "cropped_input.png"); mc.save(out / "mask_binary.png")
     if not (out / "results.jsonl").exists():
         (out / "results.jsonl").write_text("")
-    for spec in a.models:
-        label, model_file = spec.split("=", 1)
-        for steps in a.steps:
-            for seed in a.seeds:
+    done_keys = {}
+    if (out / "results.jsonl").exists():
+        for line in (out / "results.jsonl").read_text().splitlines():
+            if line.strip():
+                try:
+                    r = json.loads(line); done_keys[r["key"]] = r
+                except Exception:
+                    pass
+    # interleaved order (steps -> seeds -> models) so Q4/Q8 see similar haishare load
+    for steps in a.steps:
+        for seed in a.seeds:
+            for spec in a.models:
+                label, model_file = spec.split("=", 1)
                 key = f"{label}_s{steps}_seed{seed}"
-                if (out / f"{key}.png").exists():
-                    print(f"SKIP (resume) {key}", flush=True)
-                    continue
                 name = upload_png(comfy, rgba_bytes, f"bench_{uuid.uuid4().hex}.png")
                 try:
-                    data, wf, dur = run_one(comfy, wf_base, model_file, steps, seed, name)
+                    data, wf, dur, exec_s, queue_wait_s, pid = run_one(comfy, wf_base, model_file, steps, seed, name, a.prompt)
                 except Exception as err:
                     print(f"FAIL {key}: {err}", flush=True)
+                    continue
+                wf_sha = sha256_bytes(json.dumps(wf, sort_keys=True).encode())
+                prev = done_keys.get(key)
+                if (out / f"{key}.png").exists() and prev and prev.get("workflow_sha256") == wf_sha \
+                        and prev.get("prompt_sha256") == meta["prompt_sha256"]:
+                    print(f"SKIP (resume, validated) {key}", flush=True)
                     continue
                 (out / f"{key}.png").write_bytes(data)
                 (out / f"workflow_{key}.json").write_text(json.dumps(wf, indent=1))
                 rec = {"key": key, "model_label": label, "model_file": model_file, "steps": steps, "seed": seed,
                        "inference_resolution": list(crop.size), "wall_s": dur,
-                       "png_sha256": sha256_bytes(data),
-                       "workflow_sha256": sha256_bytes(json.dumps(wf, sort_keys=True).encode())}
+                       "exec_s": exec_s, "queue_wait_s": queue_wait_s,
+                       "prompt_sha256": meta["prompt_sha256"], "prompt_in_workflow": True,
+                       "png_sha256": sha256_bytes(data), "workflow_sha256": wf_sha}
                 with (out / "results.jsonl").open("a") as f:
                     f.write(json.dumps(rec) + "\n")
                 print(f"OK {key} {dur}s", flush=True)
