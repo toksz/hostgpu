@@ -134,6 +134,76 @@ def cleanup_caches(now: float | None = None) -> dict:
     return out
 
 
+def _workflow_meta(wf: dict) -> dict:
+    """Metadata of the ACTUAL submitted workflow (model file, sampler params, guidance)."""
+    meta = {"model": None, "sampler": None, "scheduler": None, "cfg": None, "steps": None, "seed": None,
+            "guidance": None}
+    for node in wf.values():
+        ct = node.get("class_type")
+        ins = node.get("inputs", {})
+        if ct == "UnetLoaderGGUF":
+            meta["model"] = ins.get("unet_name") or meta["model"]
+        elif ct == "KSampler":
+            meta["sampler"] = ins.get("sampler_name")
+            meta["scheduler"] = ins.get("scheduler")
+            meta["cfg"] = ins.get("cfg")
+            meta["steps"] = ins.get("steps")
+            meta["seed"] = ins.get("seed")
+        elif ct == "FluxGuidance":
+            meta["guidance"] = ins.get("guidance")
+    return meta
+
+
+def _sampling_summary(progress_events: list, ksampler_ids: set, ks_start: float | None) -> dict:
+    """Filter progress to the active KSampler node, drop duplicate/out-of-order events, compute intervals.
+
+    progress_events: list of {"node": str, "value": int, "max": int, "t": float}
+    Returns report dict; never fabricates missing steps.
+    """
+    ev = [e for e in progress_events if str(e.get("node")) in ksampler_ids]
+    kept, dups, out_of_order = [], 0, 0
+    last_t, last_v = None, None
+    for e in ev:
+        if last_t is not None and e["t"] < last_t:
+            out_of_order += 1
+            continue
+        if last_v is not None and e["value"] == last_v:
+            dups += 1
+            continue
+        kept.append(e)
+        last_t, last_v = e["t"], e["value"]
+    if not kept:
+        return {"progress_events": len(ev), "progress_duplicates": dups, "progress_out_of_order": out_of_order,
+                "first_progress_latency_ms": None, "sampling_steps_ms": None, "sampling_steps_values": None,
+                "sampling_step_stats": _stats_list([])}
+    steps_ms = [round((b["t"] - a["t"]) * 1000.0, 1) for a, b in zip(kept, kept[1:])]
+    first_lat = round((kept[0]["t"] - ks_start) * 1000.0, 1) if ks_start is not None else None
+    return {"progress_events": len(ev), "progress_duplicates": dups, "progress_out_of_order": out_of_order,
+            "first_progress_latency_ms": first_lat,
+            "sampling_steps_ms": steps_ms or None,
+            "sampling_steps_values": [e["value"] for e in kept],
+            "sampling_step_stats": _stats_list(steps_ms)}
+
+
+def _eta_stats(jobs: list) -> dict:
+    """Chronological last 20 successful fill jobs; durations = exec_s only (queue wait excluded)."""
+    hist = [j for j in jobs if j.get("ok") and j.get("kind") == "fill" and isinstance(j.get("exec_s"), (int, float))]
+    hist.sort(key=lambda j: j.get("ts", 0))
+    hist = hist[-20:]
+    durs = sorted(float(j["exec_s"]) for j in hist)
+    if not durs:
+        return {"eta_median_s": None, "eta_range_s": None, "samples": 0, "confidence": None}
+    import statistics
+    med = round(statistics.median(durs), 1)
+    if len(durs) >= 5:
+        lo, hi = round(_pct(durs, 0.1), 1), round(_pct(durs, 0.9), 1)
+        conf = "p10-p90"
+    else:
+        lo, hi = round(med * 0.75, 1), round(med * 1.25, 1)
+        conf = "median+/-25%"
+    return {"eta_median_s": med, "eta_range_s": [lo, hi], "samples": len(durs), "confidence": conf}
+
+
 def cleanup_loop(stop_ev: threading.Event, interval: float = 600.0) -> None:
     while not stop_ev.is_set():
         try:
@@ -795,22 +865,23 @@ def _metrics_read() -> dict:
         return {"jobs": []}
 
 
-def record_job(kind: str, base: str, wait_s: float | None, run_s: float | None, ok: bool, gap_s: float | None = None) -> None:
+def record_job(kind: str, base: str, wait_s: float | None, run_s: float | None, ok: bool, gap_s: float | None = None, extra: dict | None = None) -> None:
     try:
         with _metrics_lock:
             data = _metrics_read()
             jobs = data.get("jobs", [])
-            jobs.append(
-                {
-                    "ts": round(time.time(), 1),
-                    "kind": kind,
-                    "base": base,
-                    "wait_s": None if wait_s is None else round(wait_s, 1),
-                    "run_s": None if run_s is None else round(run_s, 1),
-                    "gap_s": None if gap_s is None else round(gap_s, 1),
-                    "ok": bool(ok),
-                }
-            )
+            entry = {
+                "ts": round(time.time(), 1),
+                "kind": kind,
+                "base": base,
+                "wait_s": None if wait_s is None else round(wait_s, 1),
+                "run_s": None if run_s is None else round(run_s, 1),
+                "gap_s": None if gap_s is None else round(gap_s, 1),
+                "ok": bool(ok),
+            }
+            if extra:
+                entry.update(extra)
+            jobs.append(entry)
             data["jobs"] = jobs[-200:]
             CFG["metrics_file"].parent.mkdir(parents=True, exist_ok=True)
             tmp = CFG["metrics_file"].with_suffix(".tmp")
@@ -945,18 +1016,22 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
     """
     base = (base or CFG["comfy_base"]).rstrip("/")
     cid = getattr(_ctx, "client_id", None) or uuid.uuid4().hex
-    t_submit = time.time()
-    t_submit_m = time.monotonic()
-    prof = {"ws": True, "exec_start_m": None, "node_ms": {}, "step_times": [], "cached_nodes": [],
-            "cur_node": None, "cur_start": None, "exec_end_m": None}
-    deadline = t_submit + (timeout or CFG["timeout"])
     types = {str(k): (v or {}).get("class_type") for k, v in wf.items()}
+    t_submit = time.time()
+    t_submit_m = None            # set right before POST /prompt (queue-clock start)
+    ws_connect_ms = 0.0
+    prof = {"ws_events": False, "exec_start_m": None, "node_ms": {}, "progress": [], "cached_nodes": [],
+            "cur_node": None, "cur_start": None, "exec_end_m": None, "ks_start": None, "ks_end": None,
+            "ksampler_ids": {nid for nid, ct in types.items() if ct == "KSampler"}}
+    _t_ws0 = time.monotonic()
+    deadline = t_submit + (timeout or CFG["timeout"])
     stop = threading.Event()
     ws = None
     try:
         from websockets.sync.client import connect as ws_connect
         ws = ws_connect(base.replace("https://", "wss://").replace("http://", "ws://") + "/ws?clientId=" + cid,
                         open_timeout=5, max_size=None, ping_interval=20, close_timeout=2)
+        ws_connect_ms = (time.monotonic() - _t_ws0) * 1000.0
     except Exception as err:
         log.info("ws connect failed (%s); using REST fallback", err)
         ws = None
@@ -985,6 +1060,7 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                 if not pid or str(d.get("prompt_id", "")) != str(pid):
                     continue
                 mt = msg.get("type")
+                prof["ws_events"] = True
                 if mt == "execution_start":
                     prof["exec_start_m"] = time.monotonic()
                 elif mt == "execution_cached":
@@ -1000,11 +1076,14 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                         prof["cur_node"] = str(nid)
                         prof["cur_start"] = now_m
                         nt = types.get(str(nid))
+                        if nt == "KSampler":
+                            prof["ks_start"] = now_m
                         upd = {"node": str(nid), "node_type": nt, "gpu_wait": False}
                         upd["state"] = "DECODING" if nt == "VAEDecode" else "INITIALIZING"
                         _job_state_update(pid, kind, **upd)
                 elif mt == "progress":
-                    prof["step_times"].append(time.monotonic())
+                    prof["progress"].append({"node": str(d.get("node")), "value": d.get("value"),
+                                             "max": d.get("max"), "t": time.monotonic()})
                     _job_state_update(pid, kind, state="SAMPLING", gpu_wait=False,
                                       node=str(d.get("node")) if d.get("node") is not None else None,
                                       step=d.get("value"), max_step=d.get("max"))
@@ -1012,11 +1091,15 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                     nid = str(d.get("node")) if d.get("node") is not None else None
                     if nid is not None and prof["cur_node"] == nid and prof["cur_start"] is not None:
                         prof["node_ms"][nid] = prof["node_ms"].get(nid, 0.0) + (time.monotonic() - prof["cur_start"]) * 1000.0
+                        if types.get(nid) == "KSampler":
+                            prof["ks_end"] = time.monotonic()
                         prof["cur_node"] = None; prof["cur_start"] = None
                     _job_state_update(pid, kind, node=nid, node_type=types.get(nid or ""))
                 elif mt in ("execution_success", "execution_error", "execution_interrupted"):
                     if prof["cur_node"] is not None and prof["cur_start"] is not None:
                         prof["node_ms"][prof["cur_node"]] = prof["node_ms"].get(prof["cur_node"], 0.0) + (time.monotonic() - prof["cur_start"]) * 1000.0
+                        if types.get(prof["cur_node"]) == "KSampler":
+                            prof["ks_end"] = time.monotonic()
                     prof["exec_end_m"] = time.monotonic()
                     finished.set()
                     _job_state_update(pid, kind, state="COMPLETED" if mt == "execution_success" else "FAILED")
@@ -1027,7 +1110,10 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
 
     th = None
     try:
+        t_submit_m = time.monotonic()
+        t_post0 = time.monotonic()
         queued = comfy_request("POST", "/prompt", {"prompt": wf, "client_id": cid}, timeout=60, base=base)
+        submit_ms = (time.monotonic() - t_post0) * 1000.0
         pid = queued.get("prompt_id") if isinstance(queued, dict) else None
         if not pid:
             raise InvokeError(502, "ComfyUI did not queue the workflow")
@@ -1064,29 +1150,43 @@ def comfy_run(wf: dict, base: str | None = None, timeout: float | None = None, k
                             for nid_, ms_ in prof["node_ms"].items():
                                 ntp = types.get(nid_) or nid_
                                 bytype[ntp] = round(bytype.get(ntp, 0.0) + ms_, 1)
-                            st = prof["step_times"]
-                            steps_ms = [round((b - a) * 1000.0, 1) for a, b in zip(st, st[1:])]
                             es = prof["exec_start_m"]
                             ee = prof["exec_end_m"] or time.monotonic()
+                            samp = _sampling_summary(prof["progress"], prof["ksampler_ids"], prof["ks_start"])
+                            wfmeta = _workflow_meta(wf)
                             _ctx.profile = {
-                                "ws_events": prof["ws"],
-                                "queue_wait_ms": round((es - t_submit_m) * 1000.0, 1) if es else None,
+                                "ws_events": bool(prof["ws_events"]),
+                                "ws_connect_ms": round(ws_connect_ms, 1),
+                                "submit_ms": round(submit_ms, 1),
+                                "queue_wait_ms": round((es - t_submit_m) * 1000.0, 1) if (es and t_submit_m) else None,
                                 "exec_total_ms": round((ee - es) * 1000.0, 1) if es else None,
                                 "node_ms": bytype,
                                 "cached_nodes": prof["cached_nodes"],
                                 "sampling_ms": bytype.get("KSampler"),
-                                "sampling_steps_ms": steps_ms or None,
-                                "sampling_step_stats": _stats_list(steps_ms),
+                                "ksampler_started": prof["ks_start"] is not None,
+                                "first_progress_latency_ms": samp["first_progress_latency_ms"],
+                                "sampling_steps_ms": samp["sampling_steps_ms"],
+                                "sampling_steps_values": samp["sampling_steps_values"],
+                                "sampling_step_stats": samp["sampling_step_stats"],
+                                "progress_events": samp["progress_events"],
+                                "progress_duplicates": samp["progress_duplicates"],
+                                "progress_out_of_order": samp["progress_out_of_order"],
                                 "text_encoding_ms": bytype.get("CLIPTextEncode"),
-                                "model_loading_ms": round(sum(v for k_, v in bytype.items() if "Loader" in str(k_)) or 0.0, 1),
+                                "loader_node_ms": round(sum(v for k_, v in bytype.items() if "Loader" in str(k_)) or 0.0, 1),
                                 "vae_decoding_ms": bytype.get("VAEDecode"),
                                 "download_ms": dl_ms,
+                                "workflow": wfmeta,
                             }
                         except Exception:
                             log.exception("profiler finalize")
                             _ctx.profile = {"ws_events": False}
+                        _ctx.profile = _ctx.profile or {}
                         _job_state_update(pid, kind, state="COMPLETED", done=round(t_done, 1))
-                        record_job(kind, base, None, round(t_done - t_submit, 1), True)
+                        _pf = getattr(_ctx, "profile", None) or {}
+                        _ex = {"exec_s": round((_pf.get("exec_total_ms") or 0) / 1000.0, 1) if _pf.get("exec_total_ms") else None,
+                               "model": (_pf.get("workflow") or {}).get("model"),
+                               "steps": (_pf.get("workflow") or {}).get("steps")}
+                        record_job(kind, base, None, round(t_done - t_submit, 1), True, extra=_ex)
                         log.info("job %s done: %s in %ss", str(pid)[:8], kind, round(t_done - t_submit, 1))
                         return data
             if time.time() > deadline:
@@ -1492,8 +1592,10 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
             "inference_resolution": list(upload.size),
             "steps": CFG["presets"][profile] if fill else CFG["moss_edit_steps"],
             "model": mname, "quantization": _quant_of(mname),
-            "sampler": "euler" if fill else "er_sde", "scheduler": "normal" if fill else "simple",
-            "cfg": 1.0 if fill else CFG["moss_edit_cfg"], "guidance": CFG["fill_guidance"] if fill else None,
+            "sampler": (pr.get("workflow") or {}).get("sampler"),
+            "scheduler": (pr.get("workflow") or {}).get("scheduler"),
+            "cfg": (pr.get("workflow") or {}).get("cfg"),
+            "guidance": (pr.get("workflow") or {}).get("guidance"),
             "adapter": CFG["fill_loras"][profile] if fill else [CFG["moss_edit_lora"], CFG["moss_edit_lora_strength"]],
             "outside_changed": 0 if box else None,
             "mask_source": "manual" if manual else ("auto" if mask is not None else None),
@@ -1502,14 +1604,23 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
             "clipseg_ms": _ms(sg.get("clipseg_s")),
             "sam_embedding_ms": _ms(sg.get("sam_embed_s")),
             "sam_decode_ms": _ms(sg.get("sam_decode_s")),
+            "ws_events": pr.get("ws_events"),
+            "ws_connect_ms": pr.get("ws_connect_ms"),
+            "submit_ms": pr.get("submit_ms"),
             "queue_wait_ms": pr.get("queue_wait_ms"),
             "exec_total_ms": pr.get("exec_total_ms"),
             "node_ms": pr.get("node_ms"),
             "sampling_ms": pr.get("sampling_ms"),
+            "ksampler_started": pr.get("ksampler_started"),
+            "first_progress_latency_ms": pr.get("first_progress_latency_ms"),
             "sampling_steps": pr.get("sampling_steps_ms"),
+            "sampling_steps_values": pr.get("sampling_steps_values"),
             "sampling_step_stats": pr.get("sampling_step_stats"),
+            "progress_events": pr.get("progress_events"),
+            "progress_duplicates": pr.get("progress_duplicates"),
+            "progress_out_of_order": pr.get("progress_out_of_order"),
             "text_encoding_ms": pr.get("text_encoding_ms"),
-            "model_loading_ms": pr.get("model_loading_ms"),
+            "loader_node_ms": pr.get("loader_node_ms"),
             "vae_decoding_ms": pr.get("vae_decoding_ms"),
             "download_ms": pr.get("download_ms"),
             "cached_nodes": pr.get("cached_nodes"),
@@ -1784,17 +1895,9 @@ class Handler(BaseHTTPRequestHandler):
                 pending = [str(x[1]) for x in q.get("queue_pending", [])]
             except Exception:
                 log.info("queue view unavailable")
-            # rolling ETA from comparable successful fill jobs (median, +/-25% uncertainty)
-            run_s = []
-            for f in jobs_dir.glob("*.json") if jobs_dir.is_dir() else []:
-                try:
-                    d = json.loads(f.read_text())
-                    if d.get("kind") == "fill" and d.get("state") == "COMPLETED" and d.get("done") and d.get("submitted"):
-                        run_s.append(float(d["done"]) - float(d["submitted"]))
-                except Exception:
-                    continue
-            run_s = sorted(run_s)[-20:]
-            med = round(sorted(run_s)[len(run_s) // 2], 1) if run_s else None
+            # rolling ETA: chronological last 20 successful fill jobs, exec_s only (no queue wait)
+            eta = _eta_stats(_metrics_read().get("jobs", []))
+            med = eta["eta_median_s"]
             pos = {p: {"position": idx + 1, "ahead": idx + len(running)} for idx, p in enumerate(pending)}
             cur = None
             if running:
@@ -1802,8 +1905,8 @@ class Handler(BaseHTTPRequestHandler):
                 cur = {"prompt_id": running[0], "sampling": cs.get("step") if cs else None,
                        "sampling_total": cs.get("max_step") if cs else None}
             return {"running": running, "pending": pending, "positions": pos, "current": cur,
-                    "eta_median_s": med, "eta_range_s": [round(med * 0.75, 1), round(med * 1.25, 1)] if med else None,
-                    "jobs_counted": len(run_s)}
+                    "eta_median_s": med, "eta_range_s": eta["eta_range_s"], "eta_samples": eta["samples"],
+                    "eta_confidence": eta["confidence"]}
         if path == "/v1/metrics":
             return {"summary": metrics_summary(), "recent": _metrics_read().get("jobs", [])[-30:],
                     "jobs": jobs[:20]}
@@ -1928,6 +2031,8 @@ class Handler(BaseHTTPRequestHandler):
         self._fail(status, err.message, "upstream_error")
 
     def _handle_edits(self, raw: bytes) -> None:
+        _ctx.profile = {}
+        _ctx.seg_timings = {}
         content_type = self.headers.get("Content-Type", "")
         if not content_type.lower().startswith("multipart/form-data"):
             self._fail(400, "images/edits expects multipart/form-data with an image and a prompt")

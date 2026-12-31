@@ -89,3 +89,78 @@ import os  # noqa: E402
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SamplingSummaryTests(unittest.TestCase):
+    def test_12_and_24_events_yield_n_minus_1_intervals(self):
+        for n in (12, 24):
+            evs = [{"node": "9", "value": i + 1, "max": n, "t": 100.0 + i * 2.0} for i in range(n)]
+            s = b._sampling_summary(evs, {"9"}, 99.0)
+            self.assertEqual(len(s["sampling_steps_ms"]), n - 1, n)
+            self.assertEqual(s["progress_events"], n)
+            self.assertEqual(s["first_progress_latency_ms"], 1000.0)
+            self.assertEqual(s["sampling_steps_values"], list(range(1, n + 1)))
+
+    def test_other_node_progress_ignored(self):
+        evs = [{"node": "7", "value": 1, "max": 12, "t": 100.0},
+               {"node": "9", "value": 1, "max": 12, "t": 101.0},
+               {"node": "7", "value": 2, "max": 12, "t": 101.5},
+               {"node": "9", "value": 2, "max": 12, "t": 103.0}]
+        s = b._sampling_summary(evs, {"9"}, 100.0)
+        self.assertEqual(s["progress_events"], 2)
+        self.assertEqual(len(s["sampling_steps_ms"]), 1)
+        self.assertAlmostEqual(s["sampling_steps_ms"][0], 2000.0, places=1)
+
+    def test_duplicates_dropped_and_missing_not_fabricated(self):
+        evs = [{"node": "9", "value": 1, "max": 12, "t": 10.0},
+               {"node": "9", "value": 1, "max": 12, "t": 11.0},   # duplicate value
+               {"node": "9", "value": 2, "max": 12, "t": 14.0},
+               {"node": "9", "value": 5, "max": 12, "t": 18.0}]   # missing 3,4 (not fabricated)
+        s = b._sampling_summary(evs, {"9"}, 9.0)
+        self.assertEqual(s["progress_duplicates"], 1)
+        self.assertEqual(s["sampling_steps_values"], [1, 2, 5])
+        self.assertEqual(len(s["sampling_steps_ms"]), 2)
+        self.assertEqual(s["sampling_step_stats"]["n"], 2)
+
+    def test_no_progress_returns_none(self):
+        s = b._sampling_summary([], {"9"}, 1.0)
+        self.assertIsNone(s["sampling_steps_ms"])
+        self.assertIsNone(s["first_progress_latency_ms"])
+        self.assertEqual(s["sampling_step_stats"]["n"], 0)
+
+    def test_out_of_order_dropped(self):
+        evs = [{"node": "9", "value": 1, "max": 12, "t": 10.0},
+               {"node": "9", "value": 2, "max": 12, "t": 9.5},
+               {"node": "9", "value": 3, "max": 12, "t": 12.0}]
+        s = b._sampling_summary(evs, {"9"}, 9.0)
+        self.assertEqual(s["progress_out_of_order"], 1)
+        self.assertEqual(s["sampling_steps_values"], [1, 3])
+
+    def test_workflow_meta_reads_actual_wf(self):
+        wf = {"1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "flux1-fill-dev-Q8_0.gguf"}},
+              "9": {"class_type": "KSampler", "inputs": {"sampler_name": "euler", "scheduler": "normal", "cfg": 1.0, "steps": 24, "seed": 5}},
+              "8": {"class_type": "FluxGuidance", "inputs": {"guidance": 30.0}}}
+        m = b._workflow_meta(wf)
+        self.assertEqual(m["model"], "flux1-fill-dev-Q8_0.gguf")
+        self.assertEqual((m["sampler"], m["scheduler"], m["cfg"], m["steps"], m["guidance"]), ("euler", "normal", 1.0, 24, 30.0))
+
+    def test_eta_chronological_last_20_and_median(self):
+        jobs = []
+        now = 1000.0
+        # 25 old slow jobs (exec 900s) then 20 newer fast jobs (exec 100s)
+        for i in range(25):
+            jobs.append({"ok": True, "kind": "fill", "ts": now + i, "exec_s": 900.0})
+        for i in range(20):
+            jobs.append({"ok": True, "kind": "fill", "ts": now + 100 + i, "exec_s": 100.0})
+        jobs.append({"ok": True, "kind": "fill", "ts": now + 999, "exec_s": 0.0, "run_s": 5.0})  # no exec_s -> ignored
+        e = b._eta_stats(jobs)
+        self.assertEqual(e["samples"], 20)
+        self.assertEqual(e["eta_median_s"], 100.0)
+        self.assertEqual(e["confidence"], "p10-p90")
+
+    def test_eta_excludes_queue_wait(self):
+        jobs = [{"ok": True, "kind": "fill", "ts": 1, "exec_s": 50.0, "run_s": 300.0}]
+        e = b._eta_stats(jobs)
+        self.assertEqual(e["eta_median_s"], 50.0)
+        self.assertEqual(e["confidence"], "median+/-25%")
+        self.assertEqual(e["eta_range_s"], [37.5, 62.5])
