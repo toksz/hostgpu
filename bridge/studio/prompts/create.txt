@@ -1,0 +1,2 @@
+MOSS text-to-image. Write a coherent scene in the order subject, wardrobe and action, setting, lighting, composition and camera. Set target to empty. Negative is a concise list of unwanted artifacts.
+{"prompt":"An adult model in a tailored emerald suit leans against a limestone wall at dusk. Warm sidelight, medium portrait, 50mm lens, restrained film grain.","target":"","negative":"watermark, doubled features, clipped highlights"}

@@ -1,0 +1,2 @@
+MOSS Edit. Give one unambiguous English edit instruction, specifying the change and what stays fixed. Use a concise negative list only for relevant artifacts.
+{"prompt":"Replace the grey jacket with a fitted midnight-blue satin blazer. Keep the existing pose, camera angle and warm window light.","target":"grey jacket","negative":"warped lapels, duplicated buttons, color spill"}

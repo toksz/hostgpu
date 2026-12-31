@@ -1258,7 +1258,7 @@ def comfy_t2i(prompt: str, width: int, height: int, seed: int) -> bytes:
     return comfy_run(wf, kind="t2i")
 
 
-def moss_edit(prompt: str, negative: str, image_name: str, seed: int, base=None) -> bytes:
+def moss_edit(prompt: str, negative: str, image_name: str, seed: int, base=None, *, adapter=None) -> bytes:
     wf = json.loads(CFG["moss_edit_workflow"].read_text("utf-8"))
     for node in wf.values():
         ct = node.get("class_type")
@@ -1266,7 +1266,7 @@ def moss_edit(prompt: str, negative: str, image_name: str, seed: int, base=None)
             node["inputs"]["image"] = image_name
         elif ct == "LoraLoaderModelOnly":
             node["inputs"]["lora_name"] = CFG["moss_edit_lora"]
-            node["inputs"]["strength_model"] = CFG["moss_edit_lora_strength"]
+            node["inputs"]["strength_model"] = CFG["moss_edit_lora_strength"] if adapter is None else adapter
         elif ct == "TextEncodeMOSSImageEdit":
             node["inputs"]["prompt"] = prompt if node["inputs"].get("prompt") else negative
         elif ct == "KSampler":
@@ -1364,7 +1364,7 @@ def _bbox16(mask_pil, img_w: int, img_h: int, threshold: int = 128, margin_frac:
     return x1, y1, x2, y2
 
 
-def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = None, profile="quality") -> bytes:
+def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = None, profile="quality", *, model=None, adapter=None) -> bytes:
     """Genuine masked inpainting with FLUX.1-Fill-dev (mask = alpha channel of the uploaded PNG)."""
     wf = json.loads(CFG["fill_workflow"].read_text("utf-8"))
     for node in wf.values():
@@ -1373,14 +1373,14 @@ def flux_fill_edit(prompt: str, image_name: str, seed: int, steps: int | None = 
             node["inputs"]["image"] = image_name
         elif ct == "CLIPTextEncode" and node["inputs"].get("text"):
             node["inputs"]["text"] = prompt
-        elif ct == "UnetLoaderGGUF" and CFG["fill_models"][profile]:
-            node["inputs"]["unet_name"] = CFG["fill_models"][profile]
+        elif ct == "UnetLoaderGGUF" and (model or CFG["fill_models"][profile]):
+            node["inputs"]["unet_name"] = model or CFG["fill_models"][profile]
         elif ct == "FluxGuidance":
             node["inputs"]["guidance"] = CFG["fill_guidance"]
         elif ct == "KSampler":
             node["inputs"]["seed"] = int(seed)
             node["inputs"]["steps"] = int(steps or CFG["fill_steps"])
-    lora, strength = CFG["fill_loras"][profile]
+    lora, strength = adapter if adapter is not None else CFG["fill_loras"][profile]
     if lora and strength:
         sampler = next(node for node in wf.values() if node["class_type"] == "KSampler")
         wf["fill_adapter"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
@@ -1490,7 +1490,7 @@ def fill_size(size, budget):
     return x, y
 
 
-def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, manual, profile):
+def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, manual, profile, *, studio=None):
     import io
     from PIL import Image, ImageChops, ImageFilter, ImageOps
 
@@ -1529,10 +1529,13 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
     if mask is not None:
         mask = mask.point(lambda v: 255 if v >= 128 else 0)
     box = _bbox16(mask, *im.size) if mask is not None else None
-    if not box and (manual or not CFG["allow_full"]):
+    if not box and (manual or studio or not CFG["allow_full"]):
         raise InvokeError(422, "No editable region. Supply a transparent mask or segmentation_prompt.")
     segmented = time.monotonic()
-    fill = bool(box and CFG["edit_backend"] == "fluxfill")
+    backend = studio["backend"] if studio else CFG["edit_backend"]
+    fill = bool(box and backend == "fluxfill")
+    options = studio["options"] if studio else {}
+    steps = studio["steps"] if studio else CFG["presets"][profile]
     base = CFG["moss_base"] if fill else select_moss_base("edit")
     crop = im.crop(box) if box else im
     upload = crop
@@ -1545,7 +1548,7 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
             mask.save(folder / "segmentation_mask.png")
             crop.save(folder / "cropped_input.png")
         if fill:
-            size = fill_size(crop.size, CFG["budgets"][profile])
+            size = fill_size(crop.size, studio["pixels"] if studio else CFG["budgets"][profile])
             upload = crop.resize(size, Image.Resampling.LANCZOS)
             scaled = region.resize(size, Image.Resampling.NEAREST)
             if not scaled.getbbox():
@@ -1558,9 +1561,9 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
         actual_seed = variant_seed(seed, i)
         before = time.monotonic()
         if fill:
-            raw = flux_fill_edit(to_fill_prompt(prompt), name, actual_seed, CFG["presets"][profile], profile)
+            raw = flux_fill_edit(prompt if studio else to_fill_prompt(prompt), name, actual_seed, steps, profile, **options)
         else:
-            raw = moss_edit(prompt, negative, name, actual_seed, base=base)
+            raw = moss_edit(prompt, negative, name, actual_seed, base=base, **options)
         received = time.monotonic()
         gen = Image.open(io.BytesIO(raw)).convert("RGB")
         if gen.size != crop.size:
@@ -1582,21 +1585,21 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
         end = time.monotonic()
         pr = getattr(_ctx, "profile", None) or {}
         sg = getattr(_ctx, "seg_timings", None) or {}
-        mname = (fill_model_name(profile) if fill else "MOSS-Image-SFT-int8")
+        mname = (options.get("model") or fill_model_name(profile) if fill else "MOSS-Image-SFT-int8")
         def _ms(v):
             return round(v * 1000.0, 1) if isinstance(v, (int, float)) else None
         log.info("edit_metrics %s", json.dumps({
-            "tag": tag, "variant": i, "seed": actual_seed, "profile": profile,
+            "tag": tag, "variant": i, "seed": actual_seed, "profile": studio["profile"] if studio else profile,
             "backend": "fluxfill" if fill else "moss", "upload_size": upload.size,
             "orig_resolution": list(im.size), "crop_resolution": list(crop.size),
             "inference_resolution": list(upload.size),
-            "steps": CFG["presets"][profile] if fill else CFG["moss_edit_steps"],
+            "steps": steps if fill else CFG["moss_edit_steps"],
             "model": mname, "quantization": _quant_of(mname),
             "sampler": (pr.get("workflow") or {}).get("sampler"),
             "scheduler": (pr.get("workflow") or {}).get("scheduler"),
             "cfg": (pr.get("workflow") or {}).get("cfg"),
             "guidance": (pr.get("workflow") or {}).get("guidance"),
-            "adapter": CFG["fill_loras"][profile] if fill else [CFG["moss_edit_lora"], CFG["moss_edit_lora_strength"]],
+            "adapter": options.get("adapter", CFG["fill_loras"][profile]) if fill else [CFG["moss_edit_lora"], options.get("adapter", CFG["moss_edit_lora_strength"])],
             "outside_changed": 0 if box else None,
             "mask_source": "manual" if manual else ("auto" if mask is not None else None),
             "mask_cache": sg.get("mask_cache"),
@@ -1634,7 +1637,7 @@ def localized_edits(image_bytes, prompt, negative, seed, n, tag, seg_prompt, man
     return images
 
 
-def moss_t2i(prompt: str, negative: str, width: int, height: int, seed: int) -> bytes:
+def moss_t2i(prompt: str, negative: str, width: int, height: int, seed: int, *, adapter=None) -> bytes:
     wf = json.loads(CFG["moss_workflow"].read_text("utf-8"))
     for node in wf.values():
         ct = node.get("class_type")
@@ -1647,7 +1650,7 @@ def moss_t2i(prompt: str, negative: str, width: int, height: int, seed: int) -> 
             node["inputs"]["width"] = width
             node["inputs"]["height"] = height
         elif ct == "LoraLoaderModelOnly":
-            node["inputs"]["strength_model"] = CFG["moss_lora_strength"]
+            node["inputs"]["strength_model"] = CFG["moss_lora_strength"] if adapter is None else adapter
         elif ct == "KSampler":
             node["inputs"]["seed"] = int(seed)
             node["inputs"]["steps"] = CFG["moss_steps"]
@@ -1815,8 +1818,19 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET
 
+    def _studio(self, path, raw=None):
+        if not os.getenv("STUDIO_KEY"):
+            return self._fail(404, "Studio disabled")
+        if __package__:
+            from . import studio_api
+        else:
+            import studio_api
+        studio_api.handle(self, sys.modules[__name__], path, raw)
+
     def do_GET(self):  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
+        if path == "/studio" or path.startswith("/studio/"):
+            return self._studio(path)
         if path == "/health":
             self._json(200, {"ok": True, "service": "openai-image-bridge", "jobs": metrics_summary()})
             return
@@ -1925,6 +1939,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as err:
             self._fail(400, str(err))
             return
+        if path.startswith("/studio/"):
+            return self._studio(path, raw)
         if path in ("/v1/images/edits", "/v1/images/edits/"):
             if not self._authorized():
                 self._fail(401, "invalid API key", "authentication_error")

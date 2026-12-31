@@ -1,0 +1,486 @@
+[
+  {
+    "name": [
+      "Bildstil",
+      "Visual style",
+      "Styl"
+    ],
+    "items": [
+      [
+        "Modestrecke",
+        "editorial fashion photography",
+        "Edytorial"
+      ],
+      [
+        "Reportage",
+        "candid documentary photograph",
+        "Reportaż"
+      ],
+      [
+        "Analogfilm",
+        "analog 35mm film",
+        "Klisza 35 mm"
+      ],
+      [
+        "Filmszene",
+        "cinematic still",
+        "Kadr filmowy"
+      ],
+      [
+        "Schwarzweiß",
+        "black and white portrait",
+        "Czarno-białe"
+      ],
+      [
+        "Minimalistisch",
+        "minimalist studio photography",
+        "Minimalizm"
+      ],
+      [
+        "Aquarell",
+        "soft watercolor illustration",
+        "Akwarela"
+      ],
+      [
+        "Graphic Novel",
+        "hand-drawn graphic novel",
+        "Komiks"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Licht",
+      "Lighting",
+      "Światło"
+    ],
+    "items": [
+      [
+        "Fensterlicht",
+        "soft window light",
+        "Światło z okna"
+      ],
+      [
+        "Goldene Stunde",
+        "warm golden hour",
+        "Złota godzina"
+      ],
+      [
+        "Seitenlicht",
+        "dramatic side lighting",
+        "Boczne"
+      ],
+      [
+        "Diffuses Licht",
+        "soft diffused daylight",
+        "Rozproszone"
+      ],
+      [
+        "Direktblitz",
+        "hard on-camera flash",
+        "Lampa błyskowa"
+      ],
+      [
+        "Neonkante",
+        "neon rim light",
+        "Neonowy kontur"
+      ],
+      [
+        "Low Key",
+        "low-key studio lighting",
+        "Niski klucz"
+      ],
+      [
+        "Kerzenschein",
+        "candlelight",
+        "Świece"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Kamera",
+      "Camera",
+      "Aparat"
+    ],
+    "items": [
+      [
+        "Nahaufnahme",
+        "close-up framing",
+        "Zbliżenie"
+      ],
+      [
+        "Halbporträt",
+        "waist-up portrait",
+        "Półportret"
+      ],
+      [
+        "Ganzkörper",
+        "full-length composition",
+        "Cała sylwetka"
+      ],
+      [
+        "Augenhöhe",
+        "eye-level camera",
+        "Na wysokości oczu"
+      ],
+      [
+        "85 mm",
+        "shot on an 85mm lens",
+        "85 mm"
+      ],
+      [
+        "50 mm",
+        "shot on a 50mm lens",
+        "50 mm"
+      ],
+      [
+        "Hintergrundunschärfe",
+        "shallow depth of field",
+        "Płytka ostrość"
+      ],
+      [
+        "Spiegelselfie",
+        "mirror selfie",
+        "Selfie w lustrze"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Material",
+      "Fabric",
+      "Materiał"
+    ],
+    "items": [
+      [
+        "Indigo-Denim",
+        "washed indigo denim",
+        "Jeans indygo"
+      ],
+      [
+        "Baumwolle",
+        "brushed cotton",
+        "Bawełna"
+      ],
+      [
+        "Seidensatin",
+        "soft silk satin",
+        "Satyna"
+      ],
+      [
+        "Schwarze Spitze",
+        "fine black lace",
+        "Czarna koronka"
+      ],
+      [
+        "Genarbtes Leder",
+        "grained leather",
+        "Skóra licowa"
+      ],
+      [
+        "Samt",
+        "deep velvet",
+        "Aksamit"
+      ],
+      [
+        "Rippstrick",
+        "ribbed knit fabric",
+        "Dzianina"
+      ],
+      [
+        "Leinen",
+        "natural linen",
+        "Len"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Kleidung",
+      "Wardrobe",
+      "Garderoba"
+    ],
+    "items": [
+      [
+        "Blazer",
+        "tailored blazer",
+        "Marynarka"
+      ],
+      [
+        "High-Waist-Jeans",
+        "high-waisted jeans",
+        "Jeansy z wysokim stanem"
+      ],
+      [
+        "Abendkleid",
+        "evening gown",
+        "Suknia wieczorowa"
+      ],
+      [
+        "Weites Hemd",
+        "oversized shirt",
+        "Luźna koszula"
+      ],
+      [
+        "Plisseerock",
+        "pleated midi skirt",
+        "Plisowana spódnica"
+      ],
+      [
+        "Rollkragen",
+        "fitted turtleneck",
+        "Golf"
+      ],
+      [
+        "Trenchcoat",
+        "structured trench coat",
+        "Trencz"
+      ],
+      [
+        "Seidentuch",
+        "silk scarf",
+        "Jedwabna apaszka"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Boudoir · 18+",
+      "Boudoir · 18+",
+      "Buduar · 18+"
+    ],
+    "items": [
+      [
+        "Boudoir-Strecke",
+        "adult boudoir editorial",
+        "Sesja buduarowa"
+      ],
+      [
+        "Satinmorgenmantel",
+        "adult model in a satin robe",
+        "Satynowy szlafrok"
+      ],
+      [
+        "Dessous-Kampagne",
+        "adult lingerie fashion campaign",
+        "Kampania bielizny"
+      ],
+      [
+        "Blickdichter Body",
+        "adult model in an opaque bodysuit",
+        "Kryjące body"
+      ],
+      [
+        "Pin-up-Stil",
+        "classic adult pin-up styling",
+        "Styl pin-up"
+      ],
+      [
+        "Intime Stimmung",
+        "intimate candlelit atmosphere",
+        "Kameralny nastrój"
+      ],
+      [
+        "Silhouette hinter Glas",
+        "silhouette behind frosted glass",
+        "Sylwetka za szkłem"
+      ],
+      [
+        "Vintage-Garderobe",
+        "vintage dressing room",
+        "Garderoba retro"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Haltung",
+      "Pose",
+      "Poza"
+    ],
+    "items": [
+      [
+        "Entspannte Schultern",
+        "relaxed shoulders",
+        "Luźne ramiona"
+      ],
+      [
+        "Schulterblick",
+        "looking over one shoulder",
+        "Spojrzenie przez ramię"
+      ],
+      [
+        "Am Fenster sitzend",
+        "seated by a window",
+        "Siedząc przy oknie"
+      ],
+      [
+        "Im Gehen",
+        "walking mid-stride",
+        "W ruchu"
+      ],
+      [
+        "Angelehnt",
+        "leaning against a wall",
+        "Przy ścianie"
+      ],
+      [
+        "Dreiviertelansicht",
+        "natural three-quarter pose",
+        "Ujęcie trzy czwarte"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Ausdruck",
+      "Expression",
+      "Wyraz twarzy"
+    ],
+    "items": [
+      [
+        "Leichtes Lächeln",
+        "subtle smile",
+        "Lekki uśmiech"
+      ],
+      [
+        "Direkter Blick",
+        "direct confident gaze",
+        "Pewne spojrzenie"
+      ],
+      [
+        "Nachdenklich",
+        "contemplative expression",
+        "Zamyślenie"
+      ],
+      [
+        "Spontanes Lachen",
+        "spontaneous laughter",
+        "Szczery śmiech"
+      ],
+      [
+        "Geschlossene Augen",
+        "closed eyes",
+        "Zamknięte oczy"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Umgebung",
+      "Setting",
+      "Otoczenie"
+    ],
+    "items": [
+      [
+        "Helles Loft",
+        "sunlit loft",
+        "Jasny loft"
+      ],
+      [
+        "Regennasse Straße",
+        "rainy city street at night",
+        "Deszczowa ulica"
+      ],
+      [
+        "Studiohintergrund",
+        "seamless studio backdrop",
+        "Tło studyjne"
+      ],
+      [
+        "Kiefernwald",
+        "quiet pine forest",
+        "Las sosnowy"
+      ],
+      [
+        "Felsküste",
+        "rocky coastline",
+        "Skaliste wybrzeże"
+      ],
+      [
+        "Hotelsuite",
+        "hotel suite with linen curtains",
+        "Apartament hotelowy"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Farben",
+      "Palette",
+      "Kolory"
+    ],
+    "items": [
+      [
+        "Erdtöne",
+        "muted earth tones",
+        "Barwy ziemi"
+      ],
+      [
+        "Kühles Monochrom",
+        "cool monochrome palette",
+        "Chłodny monochrom"
+      ],
+      [
+        "Magenta & Cyan",
+        "magenta and cyan reflections",
+        "Magenta i cyjan"
+      ],
+      [
+        "Pastellfarben",
+        "soft pastel colors",
+        "Pastele"
+      ],
+      [
+        "Bordeaux",
+        "deep burgundy accents",
+        "Bordo"
+      ],
+      [
+        "Bernstein",
+        "warm amber highlights",
+        "Bursztyn"
+      ]
+    ]
+  },
+  {
+    "name": [
+      "Details",
+      "Details",
+      "Detale"
+    ],
+    "items": [
+      [
+        "Stofffalten",
+        "realistic fabric folds",
+        "Fałdy materiału"
+      ],
+      [
+        "Doppelnähte",
+        "fine double stitching",
+        "Podwójne szwy"
+      ],
+      [
+        "Hautstruktur",
+        "natural skin texture",
+        "Struktura skóry"
+      ],
+      [
+        "Filmkorn",
+        "fine film grain",
+        "Ziarno filmu"
+      ],
+      [
+        "Kontaktschatten",
+        "subtle contact shadows",
+        "Cienie kontaktowe"
+      ],
+      [
+        "Glanzlichter",
+        "soft specular highlights",
+        "Subtelny połysk"
+      ]
+    ]
+  }
+]

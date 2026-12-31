@@ -1,0 +1,19 @@
+[Unit]
+Description=HostGPU Studio local vision prompt assistant
+After=network.target
+
+[Service]
+User=imgbridge
+Group=imgbridge
+WorkingDirectory=/opt/hostgpu-llm
+ExecStart=/usr/local/bin/llama-server -m /opt/hostgpu-llm/model.gguf --mmproj /opt/hostgpu-llm/mmproj.gguf --alias studio --host 127.0.0.1 --port 8081 -c 4096 -np 1 -ngl 0
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Environment=HOME=/tmp
+
+[Install]
+WantedBy=multi-user.target

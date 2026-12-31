@@ -1,5 +1,12 @@
 # hostgpu — FLUX Fill / MOSS image-editing GPU node
 
+**[HostGPU Studio](docs/STUDIO.md)** adds an optional private /studio/ workspace
+to the VPS bridge. Compose prompts in DE/EN/PL, paint masks or select an object,
+compare variants, switch configured checkpoints and LoRAs per request and optionally
+refine prompts with a local vision model. Existing Open WebUI clients keep the
+same API. Studio remains disabled until a separate STUDIO_KEY is set.
+
+
 Bootstrap for a fresh Ubuntu 24.04 GPU instance (RTX 5090 32 GB tested) that reproduces the
 current image generation stack exactly:
 
