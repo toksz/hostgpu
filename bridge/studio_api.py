@@ -53,7 +53,7 @@ def choices(b):
 def image(data):
     try:
         im = Image.open(io.BytesIO(data), formats=["PNG", "JPEG", "WEBP"])
-        if im.width * im.height > 20000000 or min(im.size) < 64 or im.is_animated:
+        if im.width * im.height > 20000000 or min(im.size) < 64 or getattr(im, "is_animated", False):
             raise ValueError("Use a still photo between 64 px per side and 20 MP.")
         return ImageOps.exif_transpose(im)
     except (OSError, Image.DecompressionBombError) as exc:
