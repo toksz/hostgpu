@@ -1,56 +1,197 @@
-"""Measure end-to-end /images/edits latency with fixed seeds and local previews."""
-import argparse
-import base64
-import json
-import mimetypes
-import os
-from pathlib import Path
-import statistics
-import time
-import urllib.request
+#!/usr/bin/env python3
+"""FLUX Fill benchmark runner (direct ComfyUI API, fixed inference resolution, resumable).
 
-from bridge import encode_multipart
+- explicit model file per run (patched into the submitted workflow, snapshot saved)
+- fixed inference resolution: crop is used exactly as-is (752x1088), no pixel-budget downscale
+- sha256 of original input, binary mask and prompt written to benchmark_meta.json
+- resume: an existing result PNG (<key>.png) is skipped
+- outputs: results.jsonl, results.csv, summary.json, workflow_<key>.json,
+  contact_sheet.png, detail_sheet.png
+
+Example:
+  python3 benchmark.py --comfy http://127.0.0.1:18189 --workflow comfy_flux_fill.json \
+    --original original.png --mask segmentation_mask.png --crop 320,895,1072,1983 \
+    --prompt "photorealistic medium-wash indigo blue skinny denim jeans ..." \
+    --models Q4_K_S=flux1-fill-dev-Q4_K_S.gguf Q8_0=flux1-fill-dev-Q8_0.gguf \
+    --steps 12 24 --seeds 2121232908 2121232909 --outdir /root/bench_q4q8
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageOps
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def post_json(url: str, payload: dict, timeout: int = 120):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def upload_png(comfy: str, png: bytes, name: str) -> str:
+    b = "----bench" + uuid.uuid4().hex
+    body = (f"--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n").encode() + png + \
+           (f"\r\n--{b}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{b}--\r\n").encode()
+    req = urllib.request.Request(comfy + "/upload/image", data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + b}, method="POST")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read())["name"]
+
+
+def run_one(comfy: str, wf_base: dict, model_file: str, steps: int, seed: int, image_name: str,
+            timeout: float = 3600.0):
+    wf = json.loads(json.dumps(wf_base))
+    for node in wf.values():
+        ct = node.get("class_type"); ins = node.get("inputs", {})
+        if ct == "UnetLoaderGGUF":
+            ins["unet_name"] = model_file
+        elif ct == "LoadImage":
+            ins["image"] = image_name
+        elif ct == "KSampler":
+            ins["steps"] = int(steps); ins["seed"] = int(seed)
+    cid = uuid.uuid4().hex
+    t0 = time.time()
+    q = post_json(comfy + "/prompt", {"prompt": wf, "client_id": cid})
+    pid = q["prompt_id"]
+    while time.time() - t0 < timeout:
+        try:
+            with urllib.request.urlopen(f"{comfy}/history/{pid}", timeout=30) as r:
+                hist = json.loads(r.read())
+        except Exception:
+            hist = None
+        if isinstance(hist, dict) and pid in hist:
+            e = hist[pid]; st = e.get("status", {})
+            if st.get("status_str") == "error":
+                raise RuntimeError("comfy error: " + json.dumps(st)[:300])
+            for out in (e.get("outputs") or {}).values():
+                for img in out.get("images", []):
+                    qs = urllib.parse.urlencode({"filename": img.get("filename", ""),
+                                                 "subfolder": img.get("subfolder", ""),
+                                                 "type": img.get("type", "output")})
+                    with urllib.request.urlopen(f"{comfy}/view?{qs}", timeout=120) as r:
+                        data = r.read()
+                    return data, wf, round(time.time() - t0, 1)
+        time.sleep(2.5)
+    raise TimeoutError("benchmark job timed out")
+
+
+def write_tables(out: Path):
+    rows = []
+    if (out / "results.jsonl").exists():
+        rows = [json.loads(l) for l in (out / "results.jsonl").read_text().splitlines() if l.strip()]
+    if not rows:
+        return
+    with (out / "results.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+    summ = {"runs": len(rows), "by_config": {r["key"]: r["wall_s"] for r in rows}}
+    (out / "summary.json").write_text(json.dumps(summ, indent=1))
+
+
+def contact_sheet(out: Path):
+    tiles = [(p, p.stem) for p in sorted(out.glob("*.png"))
+             if p.name not in ("cropped_input.png", "mask_binary.png")
+             and not p.name.startswith(("contact", "detail_"))]
+    if not tiles:
+        return
+    W, H = Image.open(tiles[0][0]).size
+    cols = 4
+    rows = (len(tiles) + cols - 1) // cols
+    pad, lab = 12, 26
+    sheet = Image.new("RGB", (cols * (W + pad) - pad, rows * (H + pad + lab)), (20, 20, 20))
+    dr = ImageDraw.Draw(sheet)
+    for i, (p, name) in enumerate(tiles):
+        im = Image.open(p).convert("RGB")
+        x = (i % cols) * (W + pad); y = (i // cols) * (H + pad + lab)
+        sheet.paste(im, (x, y + lab)); dr.text((x + 4, y + 6), name, fill=(255, 255, 255))
+    sheet.save(out / "contact_sheet.png")
+    det = []
+    for p, _ in tiles:
+        im = Image.open(p).convert("RGB")
+        det.append(im.crop((int(W * 0.35), int(H * 0.30), int(W * 0.85), int(H * 0.75)))
+                   .resize((int(W), int(H * 0.9))))
+    dw, dh = det[0].size
+    ds = Image.new("RGB", (cols * (dw + pad) - pad, rows * (dh + pad + lab)), (20, 20, 20))
+    dd = ImageDraw.Draw(ds)
+    for i, (p, name) in enumerate(tiles):
+        x = (i % cols) * (dw + pad); y = (i // cols) * (dh + pad + lab)
+        ds.paste(det[i], (x, y + lab)); dd.text((x + 4, y + 6), name, fill=(255, 255, 255))
+    ds.save(out / "detail_sheet.png")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path)
-    parser.add_argument("--url", required=True, help="Bridge base URL including /v1")
-    parser.add_argument("--prompt", required=True)
-    parser.add_argument("--segment", required=True)
-    parser.add_argument("--profiles", nargs="+", choices=["fast", "balanced", "quality"],
-                        default=["fast", "balanced", "quality"])
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out", type=Path, default=Path("benchmark-" + time.strftime("%Y%m%d-%H%M%S")))
-    args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("--runs must be positive")
-    key = os.environ["BRIDGE_API_KEY"]
-    image = args.image.read_bytes()
-    mime = mimetypes.guess_type(args.image.name)[0] or "image/png"
-    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    for profile in args.profiles:
-        times = []
-        for i in range(args.runs + 1):
-            seed = (args.seed + i - 1) % (2**32)
-            data, header = encode_multipart("image", "input" + args.image.suffix, mime, image, {
-                "model": profile, "prompt": args.prompt, "segmentation_prompt": args.segment,
-                "seed": str(seed), "response_format": "b64_json"})
-            req = urllib.request.Request(args.url.rstrip("/") + "/images/edits", data=data,
-                                         headers={"Authorization": "Bearer " + key, "Content-Type": header})
-            start = time.perf_counter()
-            with urllib.request.urlopen(req, timeout=2400) as response:
-                result = json.load(response)
-            seconds = round(time.perf_counter() - start, 3)
-            (args.out / f"{profile}-{seed}.png").write_bytes(base64.b64decode(result["data"][0]["b64_json"]))
-            row = json.dumps(dict(profile=profile, seed=seed, warmup=i == 0, seconds=seconds))
-            print(row, flush=True)
-            with (args.out / "results.jsonl").open("a") as out:
-                print(row, file=out)
-            if i:
-                times.append(seconds)
-        print(profile, "median seconds excluding warmup", statistics.median(times))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--comfy", default="http://127.0.0.1:18189")
+    ap.add_argument("--workflow", required=True)
+    ap.add_argument("--original", required=True)
+    ap.add_argument("--mask", required=True, help="full-size binary SAM mask PNG (white = garment)")
+    ap.add_argument("--crop", required=True, help="x1,y1,x2,y2 (fixed inference resolution)")
+    ap.add_argument("--prompt", required=True)
+    ap.add_argument("--models", nargs="+", required=True, help="label=file.gguf ...")
+    ap.add_argument("--steps", nargs="+", type=int, required=True)
+    ap.add_argument("--seeds", nargs="+", type=int, required=True)
+    ap.add_argument("--outdir", required=True)
+    a = ap.parse_args()
+
+    out = Path(a.outdir); out.mkdir(parents=True, exist_ok=True)
+    comfy = a.comfy.rstrip("/")
+    wf_base = json.loads(Path(a.workflow).read_text())
+    box = tuple(int(v) for v in a.crop.split(","))
+    orig = Image.open(a.original).convert("RGB")
+    mask_full = Image.open(a.mask).convert("L")
+    crop = orig.crop(box)
+    meta = {"fixed_inference_resolution": list(crop.size), "crop": list(box),
+            "input_sha256": sha256_bytes(Path(a.original).read_bytes()),
+            "mask_sha256": sha256_bytes(Path(a.mask).read_bytes()),
+            "prompt_sha256": sha256_bytes(a.prompt.encode()), "prompt": a.prompt,
+            "models": a.models, "steps": a.steps, "seeds": a.seeds}
+    (out / "benchmark_meta.json").write_text(json.dumps(meta, indent=1))
+    mc = mask_full.crop(box).point(lambda v: 255 if v >= 128 else 0)
+    rgba = crop.copy(); rgba.putalpha(ImageOps.invert(mc))
+    buf = io.BytesIO(); rgba.save(buf, format="PNG")
+    rgba_bytes = buf.getvalue()
+    crop.save(out / "cropped_input.png"); mc.save(out / "mask_binary.png")
+    if not (out / "results.jsonl").exists():
+        (out / "results.jsonl").write_text("")
+    for spec in a.models:
+        label, model_file = spec.split("=", 1)
+        for steps in a.steps:
+            for seed in a.seeds:
+                key = f"{label}_s{steps}_seed{seed}"
+                if (out / f"{key}.png").exists():
+                    print(f"SKIP (resume) {key}", flush=True)
+                    continue
+                name = upload_png(comfy, rgba_bytes, f"bench_{uuid.uuid4().hex}.png")
+                try:
+                    data, wf, dur = run_one(comfy, wf_base, model_file, steps, seed, name)
+                except Exception as err:
+                    print(f"FAIL {key}: {err}", flush=True)
+                    continue
+                (out / f"{key}.png").write_bytes(data)
+                (out / f"workflow_{key}.json").write_text(json.dumps(wf, indent=1))
+                rec = {"key": key, "model_label": label, "model_file": model_file, "steps": steps, "seed": seed,
+                       "inference_resolution": list(crop.size), "wall_s": dur,
+                       "png_sha256": sha256_bytes(data),
+                       "workflow_sha256": sha256_bytes(json.dumps(wf, sort_keys=True).encode())}
+                with (out / "results.jsonl").open("a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                print(f"OK {key} {dur}s", flush=True)
+                write_tables(out)
+    write_tables(out)
+    contact_sheet(out)
+    print("BENCHMARK DONE", flush=True)
 
 
 if __name__ == "__main__":
